@@ -1,0 +1,30 @@
+# Installer: cargo packager --release
+name = "gdrive2drive"
+product-name = "GDrive2Drive"
+version = "0.1.0"
+identifier = "io.github.gdrive2drive"
+publisher = "GDrive2Drive"
+description = "Mount your own Google Drive as a Windows drive letter"
+before-packaging-command = "cargo build --release"
+binaries-dir = "target/release"
+out-dir = "target/installer"
+formats = ["nsis"]
+icons = ["assets/icon.ico", "assets/icon.png"]
+license-file = "LICENSE"
+resources = [
+    { src = "vendor/rclone.exe", target = "rclone.exe" },
+    { src = "vendor/LICENSE-rclone.txt", target = "LICENSE-rclone.txt" },
+]
+
+[[binaries]]
+path = "gdrive2drive"
+main = true
+
+[nsis]
+installer-icon = "assets/icon.ico"
+# Not an install step: it removes "Start when I log in" when the app is uninstalled.
+preinstall-section = """
+Section "un.Startup"
+  DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GDrive2Drive"
+SectionEnd
+"""
