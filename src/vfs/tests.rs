@@ -3,6 +3,27 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::fake::{Fake, How, ROOT as TOP, SHORTCUT};
 
+#[test]
+fn the_speed_of_an_upload_is_steady_and_goes_when_it_is_stuck() {
+    let start = Instant::now();
+    let after = |ms: u64| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    // Goes on in the middle of a file, which is no speed. Then 4 MB/s in small pieces.
+    for i in 0..=80 {
+        pace.reached((5 << 30) + (i << 20), after(i * 250));
+        assert_eq!(pace.speed(after(i * 250)).is_some(), i >= 12, "{i}");
+    }
+    let near = |speed: f64, mb: f64| (speed / f64::from(1 << 20) - mb).abs() < 0.01;
+    assert!(near(pace.speed(after(20_000)).unwrap(), 4.0));
+    // One second without anything changes it a little only.
+    pace.reached(pace.sent, after(21_000));
+    assert!(near(pace.speed(after(21_000)).unwrap(), 4.0 * 14.0 / 15.0));
+    // A part is sent again.
+    pace.reached(0, after(22_000));
+    assert_eq!((pace.sent, pace.speed(after(22_000)).is_some()), (0, true));
+    assert_eq!(pace.speed(after(60_000)), None);
+}
+
 /// A drive on a Google of its own, with a cache that outlives it.
 pub struct Trial {
     pub fake: Fake,

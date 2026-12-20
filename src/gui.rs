@@ -65,6 +65,15 @@ fn size(bytes: u64) -> String {
     }
 }
 
+fn time_left(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).ceil() as u64;
+    match minutes {
+        0 | 1 => "less than a minute left".into(),
+        2..60 => format!("about {minutes} min left"),
+        _ => format!("about {} h {} min left", minutes / 60, minutes % 60),
+    }
+}
+
 /// Where the part of Drive and the part of the others end on a bar of `width`. However little it
 /// is, what is used shows.
 fn storage_ends(storage: &Storage, total: u64, width: f32) -> (f32, f32) {
@@ -116,9 +125,9 @@ fn heading(ui: &mut Ui<'_>, icon: IconName, text: &str) {
     });
 }
 
-/// How strong the color of a day is, from 0 for no uploads to 4.
+/// How strong the color of a day is, from 0 for no uploads to 5.
 fn level(bytes: u64) -> usize {
-    [1, 100 << 20, 1 << 30, 10 << 30].iter().filter(|least| bytes >= **least).count()
+    [1, 10 << 20, 100 << 20, 1 << 30, 5 << 30].iter().filter(|least| bytes >= **least).count()
 }
 
 /// Today's uploads, and a cell for every day before: a column is a week, from Sunday down.
@@ -131,9 +140,9 @@ fn uploads_by_day(ui: &mut Ui<'_>, days: &Days) {
     let (today, weekday) = win::date(0);
     let pointer = ui.pointer();
     let blues = if ui.theme().is_dark() {
-        [0x075985, 0x0284c7, 0x38bdf8, 0xbae6fd]
+        [0x0c4a6e, 0x0369a1, 0x0ea5e9, 0x7dd3fc, 0xe0f2fe]
     } else {
-        [0xbae6fd, 0x38bdf8, 0x0284c7, 0x0c4a6e]
+        [0xbae6fd, 0x38bdf8, 0x0284c7, 0x075985, 0x082f49]
     };
     let empty = ui.theme().foreground.alpha(0.08);
     let color = |level: usize| if level == 0 { empty } else { Color::hex(blues[level - 1]) };
@@ -206,8 +215,8 @@ fn uploads_by_day(ui: &mut Ui<'_>, days: &Days) {
             .truncate()
             .w_fill();
             ui.text("Less").text_sm().muted();
-            ui.canvas(5.0 * STEP - (STEP - CELL), CELL).pointer_events_none().paint(|p| {
-                for level in 0..5 {
+            ui.canvas(6.0 * STEP - (STEP - CELL), CELL).pointer_events_none().paint(|p| {
+                for level in 0..6 {
                     let cell = Rect::new(level as f32 * STEP, 0.0, CELL, CELL);
                     p.rounded(cell, 2.0, color(level));
                 }
@@ -431,6 +440,16 @@ impl Gui {
                         });
                         if upload.uploading {
                             ui.progress(upload.done);
+                            match (upload.speed, upload.done) {
+                                (Some(speed), Some(done)) => {
+                                    let left = upload.size as f64 * (1.0 - done) / speed;
+                                    let speed = size(speed as u64);
+                                    ui.text(format_args!("{speed}/s · {}", time_left(left)))
+                                }
+                                _ => ui.text("Working out the time left…"),
+                            }
+                            .text_sm()
+                            .muted();
                         }
                     });
                 });

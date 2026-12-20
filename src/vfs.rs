@@ -112,6 +112,8 @@ pub struct Upload {
     pub uploading: bool,
     /// From 0 to 1, once it has begun.
     pub done: Option<f64>,
+    /// Bytes a second, once it is steady enough to tell.
+    pub speed: Option<f64>,
     /// How often it has failed.
     pub failed: u32,
 }
@@ -187,12 +189,45 @@ pub fn is_target(path: &str) -> bool {
 }
 
 /// The content of a file, shared by all who have it open.
+/// How far an upload is, and how fast it goes.
+#[derive(Default)]
+struct Pace {
+    sent: u64,
+    /// When the speed was last measured, and how far it was then.
+    from: Option<(Instant, u64)>,
+    measured: u32,
+    speed: f64,
+}
+
+impl Pace {
+    fn reached(&mut self, sent: u64, now: Instant) {
+        self.sent = sent;
+        match self.from {
+            Some((at, _)) if now - at < Duration::from_secs(1) => return,
+            Some((at, before)) if sent >= before => {
+                let speed = (sent - before) as f64 / (now - at).as_secs_f64();
+                // The mean of the last 15 seconds or so, or the time left would jump about.
+                self.measured += 1;
+                self.speed += (speed - self.speed) / f64::from(self.measured.min(15));
+            }
+            // The beginning, or a part is sent again.
+            _ => {}
+        }
+        self.from = Some((now, sent));
+    }
+
+    /// Not from the first moments, when Windows takes what is not sent yet, nor when it is stuck.
+    fn speed(&self, now: Instant) -> Option<f64> {
+        let lately = self.from.is_some_and(|(at, _)| now - at < Duration::from_secs(30));
+        (lately && self.measured >= 3 && self.speed >= 1.0).then_some(self.speed)
+    }
+}
+
 pub struct Content {
     path: PathBuf,
     data: Mutex<Data>,
     streams: Mutex<Streams>,
-    /// How far an upload is.
-    sent: AtomicU64,
+    pace: Mutex<Pace>,
 }
 
 struct Data {
@@ -259,6 +294,10 @@ struct Stream {
 }
 
 impl Content {
+    fn pace(&self) -> MutexGuard<'_, Pace> {
+        self.pace.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn new(dir: &Path, entry: Option<&Entry>) -> Content {
         let name = &win::random_hex()[..32];
         Content::at(dir.join(format!("{name}.data")), entry)
@@ -288,7 +327,7 @@ impl Content {
             path,
             data: Mutex::new(data),
             streams: Mutex::default(),
-            sent: AtomicU64::new(0),
+            pace: Mutex::default(),
         }
     }
 
@@ -1727,12 +1766,14 @@ impl Vfs {
             let Some(content) = node.content() else { continue };
             let data = content.data();
             let Some(dirty) = &data.dirty else { continue };
-            let done = content.sent.load(Ordering::Relaxed) as f64 / data.size.max(1) as f64;
+            let pace = content.pace();
+            let done = pace.sent as f64 / data.size.max(1) as f64;
             let upload = Upload {
                 name: node.name.clone(),
                 size: data.size,
                 uploading: data.uploading,
                 done: (data.uploading && done > 0.0).then_some(done.min(1.0)),
+                speed: pace.speed(Instant::now()).filter(|_| data.uploading),
                 failed: dirty.failed,
             };
             uploads.push((!data.uploading, dirty.due, upload));
@@ -1759,7 +1800,7 @@ impl Vfs {
             match due.min() {
                 Some((due, number)) if due <= now => {
                     let content = tree.nodes.get(&number)?.content()?.clone();
-                    content.sent.store(0, Ordering::Relaxed);
+                    *content.pace() = Pace::default();
                     content.data().uploading = true;
                     return Some((number, content));
                 }
@@ -1880,7 +1921,7 @@ impl Vfs {
             }
             read_at(data.file(&content.path)?, at, piece)
         };
-        let progress = |at: u64| content.sent.store(at, Ordering::Relaxed);
+        let progress = |at: u64| content.pace().reached(at, Instant::now());
         let entry = match self.drive.upload(&file, &mut session, &read, &progress) {
             Ok(entry) => entry,
             Err(error) => {

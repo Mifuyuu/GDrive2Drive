@@ -159,6 +159,7 @@ fn the_queue_tells_the_state_of_each_file() {
         size: 3 << 20,
         uploading,
         done,
+        speed: None,
         failed,
     };
     let mut uploads = vec![
@@ -168,7 +169,10 @@ fn the_queue_tells_the_state_of_each_file() {
         upload("d", false, None, 2),
     ];
     uploads.extend((0..30).map(|i| upload(&format!("more {i}"), false, None, 0)));
+    uploads[0].speed = Some(8192.0);
     let view = view("queue", State { uploads, ..mounted() }, None);
+    view.get(Role::Label, "0.0 MB/s · about 4 min left");
+    view.get(Role::Label, "Working out the time left…");
     for text in ["46%", "Starting", "Failed, will try again"] {
         view.get(Role::Label, &format!("3.0 MB · {text}"));
     }
@@ -181,6 +185,15 @@ fn the_queue_tells_the_state_of_each_file() {
     for button in ["Minimize", "Maximize", "Close"] {
         view.get(Role::Button, button);
     }
+}
+
+#[test]
+fn the_time_left_is_told_in_words() {
+    let told = [0.0, 60.0, 61.0, 3540.0, 3541.0, 5400.0].map(time_left);
+    let minute = "less than a minute left";
+    let others = ["about 2 min left", "about 59 min left", "about 1 h 0 min left", "about 1 h 30 min left"];
+    assert_eq!(told[..2], [minute, minute]);
+    assert_eq!(told[2..], others);
 }
 
 #[test]
@@ -219,9 +232,9 @@ fn both_parts_of_the_storage_show_however_small() {
 
 #[test]
 fn a_day_with_more_uploads_is_stronger() {
-    let levels = [0, 1, 100 << 20, 1 << 30, 10 << 30].map(level);
-    assert_eq!(levels, [0, 1, 2, 3, 4]);
-    assert_eq!(level((100 << 20) - 1), 1);
+    let levels = [0, 1, 10 << 20, 100 << 20, 1 << 30, 5 << 30].map(level);
+    assert_eq!(levels, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(level((10 << 20) - 1), 1);
 }
 
 #[test]

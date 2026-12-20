@@ -102,8 +102,9 @@ restart** does it at once. Only a copy made by the installer updates itself.
   before in the file's history.
 - Reading fetches only the parts that are read. Changing part of a file fetches all of it first, as
   Google takes only whole files.
-- Two files upload at a time, each with a progress bar in the window; the others wait in the queue
-  below them. An upload begins about 5 seconds after a file is closed. To change how many go at once,
+- Two files upload at a time, each with a progress bar, its speed and the time left in the window; the
+  others wait in the queue below them. An upload begins about 5 seconds after a file is closed. To
+  change how many go at once,
   see `UPLOADS_AT_ONCE` in `src/vfs.rs`: more is faster for many small files.
 - Files you save are kept on disk until they are uploaded, also through a crash or restart. The
   window lists them. The cache can exceed its limit while it holds those.
@@ -112,7 +113,7 @@ restart** does it at once. Only a copy made by the installer updates itself.
 - A file that was changed here but deleted elsewhere before its upload is not lost: it is uploaded as
   a new file in the main folder, and the log says so.
 - **Uploaded today** and its cells, one for each day, count finished uploads from this PC, each time a
-  file is saved. The color gets stronger at 100 MB, 1 GB and 10 GB a day. About a year is kept in
+  file is saved. The color gets stronger at 10 MB, 100 MB, 1 GB and 5 GB a day. About a year is kept in
   `uploaded.json`.
 - **Theme** sets the window to light or dark, or lets it follow Windows.
 - The app refuses to sign out while files wait for upload. If you are asked to sign in again, use
