@@ -11,10 +11,6 @@ out-dir = "target/installer"
 formats = ["nsis"]
 icons = ["assets/icon.ico", "assets/icon.png"]
 license-file = "LICENSE"
-resources = [
-    { src = "vendor/rclone.exe", target = "rclone.exe" },
-    { src = "vendor/LICENSE-rclone.txt", target = "LICENSE-rclone.txt" },
-]
 
 [[binaries]]
 path = "gdrive2drive"

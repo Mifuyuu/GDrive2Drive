@@ -26,4 +26,4 @@ GDrive2Drive is not made, approved or supported by Google. Google Drive is a tra
 
 ## Other software
 
-The app uses rclone (MIT License) and WinFsp (GPLv3 with an exception for open source). Their own licenses apply to them.
+The app uses WinFsp (GPLv3 with an exception for open source). Its own license applies to it.

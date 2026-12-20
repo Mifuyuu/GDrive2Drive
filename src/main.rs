@@ -1,9 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod drive;
+#[cfg(test)]
+mod fake;
 mod gui;
-mod rclone;
+mod http;
+mod sign_in;
 mod supervisor;
+mod update;
+mod vfs;
 mod win;
+mod winfsp;
 
 use std::sync::{Arc, OnceLock};
 
@@ -11,8 +18,9 @@ use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 
 use gui::Gui;
-use rclone::{Client, Paths};
-use supervisor::{Command, Handle, Status};
+use sign_in::{Client, Google};
+use supervisor::{Command, Handle, Paths, Status};
+use update::Updater;
 
 const NAME: &str = "GDrive2Drive";
 const ID: &str = "io.github.gdrive2drive";
@@ -125,17 +133,13 @@ impl App for Program {
     }
 }
 
-/// `rclone.exe` is beside the program, or in `vendor` when run from a source folder.
 fn paths() -> Result<Paths, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let beside = exe.with_file_name("rclone.exe");
-    let vendor = exe.ancestors().nth(3).map(|root| root.join(r"vendor\rclone.exe"));
-    let rclone = vendor.filter(|v| !beside.exists() && v.exists()).unwrap_or(beside);
     let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
     Ok(Paths {
         dir: std::path::Path::new(&local).join(NAME),
-        rclone,
-        credential: format!("{NAME}/rclone-config"),
+        credential: format!("{NAME}/google"),
+        google: Google::default(),
+        open: win::open,
     })
 }
 
@@ -154,17 +158,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let paths = paths()?;
     let settings = supervisor::Settings::load(&paths.dir);
+    // Before anything is mounted, so that it interrupts nothing.
+    if settings.auto_update && update::installed() && update::install(&paths.dir) {
+        return Ok(());
+    }
     let folder = paths.dir.clone();
     let waker: Arc<OnceLock<Waker>> = Arc::default();
     let wake = waker.clone();
-    let handle = Handle::start(paths, move || {
+    let changed = move || {
         if let Some(waker) = wake.get() {
             waker.wake();
         }
-    });
+    };
+    let updater = Updater::start(folder.clone(), settings.auto_update, changed.clone());
+    let handle = Handle::start(paths, changed);
     let icon = Bitmap::from_png(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?;
     let program = Program {
-        gui: Gui::new(handle, settings, folder, icon.clone(), built_in_client()),
+        gui: Gui::new(
+            handle,
+            updater.clone(),
+            settings,
+            folder.clone(),
+            icon.clone(),
+            built_in_client(),
+        ),
         instance,
         icon,
         waker,
@@ -174,5 +191,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         show: !std::env::args().any(|arg| arg == BACKGROUND),
     };
     cpui::run_in_background(Options::new(NAME), program)?;
+    if updater.installs_on_exit() {
+        update::install(&folder);
+    }
     Ok(())
 }

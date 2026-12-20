@@ -1,57 +1,83 @@
-use std::path::PathBuf;
-
 use super::*;
-use crate::rclone::{create_encrypted_config, start};
+use crate::fake::{Fake, How};
+use crate::http::{Answer, Body, Http};
 
-struct Sandbox(Paths);
+struct Sandbox {
+    fake: Fake,
+    paths: Paths,
+}
+
+/// In place of the browser.
+fn visit(address: &str) {
+    let address = address.to_string();
+    std::thread::spawn(move || {
+        let http = Http::new().unwrap();
+        let mut page = http.send("GET", &address, &[], Body::Empty, Answer::RawFollowed).unwrap();
+        page.whole(1 << 20).unwrap();
+    });
+}
 
 impl Sandbox {
+    /// Signed in, with nothing mounted until it is asked for.
     fn new(name: &str) -> Sandbox {
         let id = format!("GDrive2Drive-test-{name}-{}", std::process::id());
         let dir = std::env::temp_dir().join(&id);
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let rclone = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"vendor\rclone.exe");
-        assert!(rclone.exists(), "run scripts\\build-rclone.ps1 first");
-        Sandbox(Paths { dir, rclone, credential: id })
+        let fake = Fake::start();
+        fake.account().save(&id).unwrap();
+        let paths = Paths { dir, credential: id, google: fake.google.clone(), open: visit };
+        // Other tests take letters from the other end.
+        let letter = ('D'..='L').find(|letter| !win::drive_exists(*letter)).unwrap();
+        let settings = Settings { letter, mount_on_start: false, ..Settings::default() };
+        settings.save(&paths.dir).unwrap();
+        Sandbox { fake, paths }
     }
 
-    /// Writes a config through rclone's remote control, as signing in does.
-    fn configure(&self, request: &Value) -> String {
-        let config = self.0.config();
-        create_encrypted_config(&self.0, &config).unwrap();
-        let rcd = start(&self.0, &config, &["rcd".into()], |_| {}, || {}).unwrap();
-        wait("rclone's remote control", || {
-            rcd.remote.call("rc/noop", &json!({}), RC_TIMEOUT).is_ok()
-        });
-        rcd.remote.call("config/create", request, Duration::from_secs(60)).unwrap();
-        fs::read_to_string(config).unwrap()
+    fn start(&self) -> Handle {
+        Handle::start(self.paths.clone(), || {})
+    }
+
+    fn drive(&self) -> PathBuf {
+        PathBuf::from(format!("{}:\\", Settings::load(&self.paths.dir).letter))
     }
 }
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = win::delete_secret(&self.0.credential);
-        let _ = fs::remove_dir_all(&self.0.dir);
+        let _ = win::delete_secret(&self.paths.credential);
+        let _ = fs::remove_dir_all(&self.paths.dir);
     }
-}
-
-fn client(secret: &str) -> Client {
-    Client { id: "id.apps.googleusercontent.com".into(), secret: secret.into() }
 }
 
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < Duration::from_secs(60), "timed out: {what}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn reaches(handle: &Handle, status: Status) {
+    let state = || handle.state();
+    let start = Instant::now();
+    while state().status != status {
+        let late = start.elapsed() > Duration::from_secs(60);
+        assert!(!late, "{:?}, not {status:?}: {:#?}", state().status, state().log);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn quit(handle: &Handle) {
+    handle.send(Command::Quit);
+    wait("the end", || handle.state().finished);
 }
 
 #[test]
 fn settings_from_a_damaged_file_are_the_defaults() {
     let sandbox = Sandbox::new("settings");
-    let dir = &sandbox.0.dir;
-    let settings = Settings { letter: 'X', mount_on_start: false, cache_gb: 20 };
+    let dir = &sandbox.paths.dir;
+    let settings = Settings { letter: 'X', mount_on_start: false, cache_gb: 20, auto_update: false };
     settings.save(dir).unwrap();
     assert_eq!(Settings::load(dir), settings);
     for bad in ["{", r#"{"letter":"&"}"#, r#"{"cache_gb":0}"#] {
@@ -61,299 +87,201 @@ fn settings_from_a_damaged_file_are_the_defaults() {
 }
 
 #[test]
-fn small_rules() {
+fn waiting_grows_up_to_five_minutes() {
     assert_eq!(backoff(0).as_secs(), 5);
     assert_eq!(backoff(2).as_secs(), 20);
     assert_eq!(backoff(u32::MAX).as_secs(), 300);
-    assert_eq!(without_date("2026/12/20 13:41:18 NOTICE: hello"), "NOTICE: hello");
-    assert_eq!(without_date("hello"), "hello");
-    assert!(sign_in_refused(r#"oauth2: "invalid_grant" "Token has been expired""#));
-    assert!(!sign_in_refused("dial tcp: lookup www.googleapis.com: no such host"));
 }
 
 #[test]
-fn an_upload_counts_once_and_on_its_day() {
+fn uploads_are_kept_by_day() {
     let sandbox = Sandbox::new("uploaded");
-    let at = |time: &str, size| (format!("{time} a"), size);
-    let first = [at("2026-12-19T23:59:59", 1), at("2026-12-20T00:00:01", 2)];
     let mut days = Days::new();
-    add_uploads(&mut days, &first, &[]);
-    add_uploads(&mut days, &[first[1].clone(), at("2026-12-20T00:00:02", 2)], &first);
+    for (day, bytes) in [("2026-12-19", 1), ("2026-12-20", 2), ("2026-12-20", 2)] {
+        add_upload(&mut days, day.into(), bytes);
+    }
     assert_eq!(days["2026-12-19"], Uploaded { files: 1, bytes: 1 });
     assert_eq!(days["2026-12-20"], Uploaded { files: 2, bytes: 4 });
-    save_days(&sandbox.0.dir, &days).unwrap();
-    assert_eq!(load_days(&sandbox.0.dir), days);
-
-    let many: Vec<_> = (0..DAYS_KEPT).map(|i| at(&format!("3000-{i:05}"), 1)).collect();
-    add_uploads(&mut days, &many, &[]);
-    assert!(days.len() <= DAYS_KEPT && !days.contains_key("2026-12-19"));
-}
-
-#[test]
-fn storage_counts_what_other_google_services_use() {
-    let about = json!({ "used": 5, "trashed": 1, "other": 8, "free": 2, "total": 15 });
-    let storage = Storage { drive: 5, other: 8, free: Some((2, 15)) };
-    assert_eq!(Storage::from(&about), Some(storage));
-    let over = Storage::from(&json!({ "used": 5, "other": 12, "free": -2, "total": 15 }));
-    assert_eq!(over.unwrap().free, Some((0, 15)));
-    let unlimited = Storage::from(&json!({ "used": 5, "other": 8 }));
-    assert_eq!(unlimited.unwrap().free, None);
-}
-
-#[test]
-fn a_fatal_error_is_told_from_what_came_before() {
-    let output = "2026/12/20 13:41:18 ERROR : invalid_grant\n2026/12/20 13:41:19 NOTICE: bye\n";
-    assert_eq!(last_words(output), "NOTICE: bye");
-    let call = "2026/12/20 13:41:20 ERROR : rc: \"operations/about\": error: invalid_grant\n";
-    assert_eq!(last_words(&format!("{output}{call}")), "NOTICE: bye");
-    let off = "2026/12/20 13:41:18 NOTICE: hello\n2026/12/20 13:41:19 CRITICAL: Failed to create \
-               file system for \"gdrive:\": couldn't find root directory ID: googleapi: Error 403: \
-               Google Drive API has not been used in project 123456 before or it is disabled. \
-               Enable it by visiting https://console.developers.google.com/apis/api/\
-               drive.googleapis.com/overview?project=123456 then retry.\nDetails:\n[\n]\n\
-               , accessNotConfigured\n";
-    let words = last_words(off);
-    assert!(words.starts_with("Failed to create") && words.ends_with("accessNotConfigured"));
-    assert!(drive_is_off(words).unwrap().ends_with("/drive.googleapis.com?project=123456"));
-    assert_eq!(drive_is_off("no such host"), None);
-}
-
-#[test]
-fn the_config_is_never_written_in_plain_text() {
-    let sandbox = Sandbox::new("encrypted");
-    let text = sandbox.configure(&json!({
-        "name": "gdrive", "type": "alias", "parameters": { "remote": "C:/marker" },
-    }));
-    assert!(text.contains("RCLONE_ENCRYPT_V0:") && !text.contains("marker"), "{text}");
-}
-
-#[test]
-fn rclone_dies_with_its_handle_and_refuses_strangers() {
-    let sandbox = Sandbox::new("job");
-    let config = sandbox.0.config();
-    create_encrypted_config(&sandbox.0, &config).unwrap();
-    let (sender, exited) = channel();
-    let args = ["rcd".to_string()];
-    let rcd = start(&sandbox.0, &config, &args, |_| {}, move || sender.send(()).unwrap()).unwrap();
-    wait("rclone", || rcd.remote.call("config/listremotes", &json!({}), RC_TIMEOUT).is_ok());
-    let stranger = rcd.remote.with_password("wrong");
-    assert!(stranger.call("config/listremotes", &json!({}), RC_TIMEOUT).is_err());
-    // Nobody is signed in, but this shows that rclone was built with the call.
-    let refused = rclone::account(&rcd.remote, RC_TIMEOUT).unwrap_err();
-    assert!(refused.contains("token"), "{refused}");
-    assert!(exited.try_recv().is_err(), "it should still run");
-    drop(rcd);
-    exited.recv_timeout(Duration::from_secs(10)).expect("it should be gone");
+    save_days(&sandbox.paths.dir, &days).unwrap();
+    assert_eq!(load_days(&sandbox.paths.dir), days);
+    for i in 0..DAYS_KEPT {
+        add_upload(&mut days, format!("3000-{i:05}"), 1);
+    }
+    assert!(days.len() <= DAYS_KEPT && !days.contains_key("2026-12-20"));
 }
 
 #[test]
 fn signing_out_keeps_files_that_are_not_uploaded() {
     let sandbox = Sandbox::new("sign-out");
-    Settings { mount_on_start: false, ..Settings::default() }.save(&sandbox.0.dir).unwrap();
-    fs::write(sandbox.0.config(), "x").unwrap();
-    let meta = sandbox.0.cache().join(r"vfsMeta\gdrive");
-    fs::create_dir_all(&meta).unwrap();
-    fs::write(meta.join("a"), r#"{"Dirty":true}"#).unwrap();
-    let handle = Handle::start(sandbox.0.clone(), || {});
+    let cache = sandbox.paths.cache();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("a.json"), "{}").unwrap();
+    fs::write(cache.join("a.data"), "x").unwrap();
+    let handle = sandbox.start();
     handle.send(Command::SignOut);
     wait("the refusal", || handle.state().message.is_some());
-    assert!(handle.state().signed_in && meta.join("a").exists());
+    assert!(handle.state().signed_in && cache.join("a.data").exists());
+    assert!(sandbox.paths.signed_in());
 
-    fs::write(meta.join("a"), r#"{"Dirty":false}"#).unwrap();
+    fs::remove_file(cache.join("a.json")).unwrap();
     handle.send(Command::SignOut);
     wait("signing out", || !handle.state().signed_in);
-    assert!(!sandbox.0.cache().exists() && !sandbox.0.signed_in());
+    assert!(!cache.exists(), "{:?}", handle.state().log);
+    assert_eq!(win::read_secret(&sandbox.paths.credential).unwrap(), None);
+    quit(&handle);
 }
 
-/// Mounts a local folder in place of Google Drive: everything but Google is real.
+#[test]
+fn a_sign_in_that_fails_or_is_cancelled_keeps_the_old_one() {
+    let sandbox = Sandbox::new("sign-in-fails");
+    sandbox.fake.state().refuse_sign_in = Some("access_denied".into());
+    let handle = sandbox.start();
+    handle.send(Command::SignIn(None));
+    wait("the failure", || handle.state().message.is_some_and(|m| m.contains("not allowed")));
+    assert_eq!(handle.state().status, Status::Stopped);
+    assert!(sandbox.paths.signed_in());
+    quit(&handle);
+
+    let paths = Paths { open: |_| {}, ..sandbox.paths.clone() };
+    let handle = Handle::start(paths, || {});
+    handle.send(Command::SignIn(None));
+    reaches(&handle, Status::SigningIn);
+    handle.send(Command::CancelSignIn);
+    reaches(&handle, Status::Stopped);
+    assert!(sandbox.paths.signed_in());
+    handle.send(Command::SignIn(None));
+    reaches(&handle, Status::SigningIn);
+    quit(&handle);
+}
+
+#[test]
+fn a_sign_in_that_windows_cannot_read_is_not_taken_for_none() {
+    let sandbox = Sandbox::new("unreadable");
+    // Windows refuses an entry without a name.
+    let paths = Paths { credential: String::new(), ..sandbox.paths.clone() };
+    let handle = Handle::start(paths, || {});
+    handle.send(Command::Mount);
+    reaches(&handle, Status::Retrying);
+    assert!(handle.state().signed_in);
+    assert!(handle.state().message.unwrap().contains("Credential Manager"));
+    quit(&handle);
+}
+
 #[test]
 #[ignore = "needs WinFsp and a free drive letter"]
-fn the_mount_works_and_recovers() {
-    assert!(winfsp_installed(), "WinFsp is not installed");
+fn the_drive_comes_goes_and_recovers() {
     let sandbox = Sandbox::new("mount");
-    let stored = sandbox.0.dir.join("stored");
-    fs::create_dir_all(&stored).unwrap();
-    sandbox.configure(&json!({
-        "name": "gdrive", "type": "alias", "parameters": { "remote": stored },
-    }));
-    let letter = ('M'..='Z').find(|l| !win::drive_exists(*l)).unwrap();
-    Settings { letter, mount_on_start: true, cache_gb: 1 }.save(&sandbox.0.dir).unwrap();
-    let handle = Handle::start(sandbox.0.clone(), || {});
-    let status = |wanted: Status| wait(&format!("{wanted:?}"), || handle.state().status == wanted);
-    status(Status::Mounted);
+    let drive = sandbox.drive();
+    let cache = sandbox.paths.cache();
+    sandbox.fake.state().offline = true;
+    let handle = sandbox.start();
     handle.send(Command::Watch(true));
-    wait("the account check", || handle.state().online == Some(true));
+    handle.send(Command::Mount);
+    // Without a network it says so, and goes on trying.
+    reaches(&handle, Status::Retrying);
+    assert!(handle.state().message.unwrap().contains("cannot be reached"));
+    assert!(!drive.exists());
+    sandbox.fake.state().offline = false;
+    reaches(&handle, Status::Mounted);
+    wait("the account", || handle.state().account.as_deref() == Some("som•••@example.com"));
+    wait("the storage", || handle.state().storage.is_some());
+    assert_eq!(handle.state().online, Some(true));
 
-    let drive = PathBuf::from(format!("{letter}:\\"));
-    let big: Vec<u8> = (0..20_000_000u32).map(|i| (i % 251) as u8).collect();
-    fs::create_dir(drive.join("folder")).unwrap();
-    fs::write(drive.join(r"folder\big.bin"), &big).unwrap();
-    assert!(fs::read(drive.join(r"folder\big.bin")).unwrap() == big);
-    fs::rename(drive.join(r"folder\big.bin"), drive.join("moved.bin")).unwrap();
-    fs::remove_dir(drive.join("folder")).unwrap();
-    wait("the upload", || fs::read(stored.join("moved.bin")).is_ok_and(|b| b == big));
-    fs::remove_file(drive.join("moved.bin")).unwrap();
-    wait("the deletion", || !stored.join("moved.bin").exists());
     let uploaded = || {
         let days = handle.state().uploaded;
         days.values().fold((0, 0), |sum, day| (sum.0 + day.files, sum.1 + day.bytes))
     };
-    wait("the count", || uploaded() == (1, 20_000_000));
+    fs::write(drive.join("a.txt"), "hello").unwrap();
+    wait("the queue", || handle.state().uploads.iter().any(|upload| upload.name == "a.txt"));
+    wait("the upload", || uploaded() == (1, 5));
+    wait("the empty queue", || handle.state().uploads.is_empty());
 
-    // Written right before a kill: the next mount uploads it.
+    // A full account is told, and the message goes when there is room.
+    sandbox.fake.state().quota = 6;
+    fs::write(drive.join("b.txt"), "hello again").unwrap();
+    let says = |what: &str| handle.state().message.is_some_and(|message| message.contains(what));
+    wait("the problem", || says("no space left"));
+    sandbox.fake.state().quota = 1 << 30;
+    wait("the second upload", || uploaded() == (2, 16));
+    wait("no message", || handle.state().message.is_none());
+
+    // Offline in the middle of work, with a file that waits, also over an unmount.
+    sandbox.fake.state().offline = true;
     fs::write(drive.join("late.txt"), "late").unwrap();
-    let ours = sandbox.0.dir.display().to_string();
-    let kill = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | \
-         Where-Object {{ $_.CommandLine -like '*{ours}*' }} | \
-         ForEach-Object {{ Stop-Process -Force -Id $_.ProcessId }}"
-    );
-    let mut killer = std::process::Command::new("powershell");
-    assert!(killer.args(["-NoProfile", "-Command", &kill]).status().unwrap().success());
-    status(Status::Retrying);
-    status(Status::Mounted);
-    wait("the late upload", || fs::read(stored.join("late.txt")).is_ok_and(|b| b == b"late"));
-
-    handle.send(Command::Unmount);
-    status(Status::Stopped);
-    assert!(!win::drive_exists(letter));
-    assert_eq!(uploaded(), (2, 20_000_004));
-
-    // Signing out of a mounted drive: refused while a file waits, or else it unmounts first.
-    handle.send(Command::Mount);
-    status(Status::Mounted);
-    wait("the cache", || rclone::files_not_uploaded(&sandbox.0.cache()) == 0);
-    let waiting = sandbox.0.cache().join(r"vfsMeta\waiting");
-    fs::write(&waiting, r#"{"Dirty":true}"#).unwrap();
+    wait("the bad news", || handle.state().online == Some(false) && says("cannot be reached"));
+    assert_eq!(fs::read(drive.join("late.txt")).unwrap(), b"late");
     handle.send(Command::SignOut);
-    let refused = |m: String| m.starts_with("Not signed out");
-    wait("the refusal", || handle.state().message.is_some_and(refused));
-    assert!(handle.state().status == Status::Mounted && win::drive_exists(letter));
-    fs::remove_file(&waiting).unwrap();
+    wait("the refusal", || says("Not signed out"));
+    assert!(drive.exists());
+    handle.send(Command::Unmount);
+    reaches(&handle, Status::Stopped);
+    assert!(!drive.exists());
+    assert_eq!((handle.state().not_uploaded, vfs::not_uploaded(&cache)), (1, 1));
+    assert!(says("1 file(s) are not uploaded yet"));
+    sandbox.fake.state().offline = false;
+    handle.send(Command::Mount);
+    reaches(&handle, Status::Mounted);
+    wait("the late upload", || uploaded() == (3, 20));
+    assert_eq!(sandbox.fake.tree()["/late.txt"].as_deref(), Some(&b"late"[..]));
+
+    // Signing in again while mounted.
+    handle.send(Command::SignIn(None));
+    wait("the new sign-in", || handle.state().log.iter().any(|line| line.ends_with("Signed in")));
+    reaches(&handle, Status::Mounted);
     handle.send(Command::SignOut);
     wait("signing out", || !handle.state().signed_in);
-    assert!(handle.state().status == Status::Stopped && !win::drive_exists(letter));
-    assert!(!sandbox.0.cache().exists() && !sandbox.0.signed_in());
-    assert_eq!(fs::read(stored.join("late.txt")).unwrap(), b"late");
-    handle.send(Command::Quit);
-    wait("the end", || handle.state().finished);
+    assert!(handle.state().status == Status::Stopped && !drive.exists());
+    assert!(!cache.exists(), "{:?}", handle.state().log);
+    assert_eq!(win::read_secret(&sandbox.paths.credential).unwrap(), None);
+    assert_eq!(sandbox.fake.tree().len(), 3, "what is on Drive stays there");
+    handle.send(Command::Mount);
+    wait("the hint", || says("Sign in to Google first"));
+    quit(&handle);
+    assert_eq!(load_days(&sandbox.paths.dir).values().map(|day| day.files).sum::<u64>(), 3);
 }
 
 #[test]
 #[ignore = "needs WinFsp and a free drive letter"]
-fn uploads_wait_in_a_queue() {
-    let sandbox = Sandbox::new("queue");
-    let stored = sandbox.0.dir.join("stored");
-    fs::create_dir_all(&stored).unwrap();
-    sandbox.configure(&json!({
-        "name": "gdrive", "type": "alias", "parameters": { "remote": stored },
-    }));
-    let letter = ('D'..='H').find(|l| !win::drive_exists(*l)).unwrap();
-    let mut args = rclone::mount_args(&sandbox.0, letter, 1);
-    args.push("--bwlimit=4M".into());
-    let mount = start(&sandbox.0, &sandbox.0.config(), &args, |_| {}, || {}).unwrap();
-    wait("the drive", || win::drive_exists(letter));
-    for i in 0..5 {
-        fs::write(format!("{letter}:\\{i}.bin"), vec![i; 4_000_000]).unwrap();
-    }
-    let (mut together, mut waited, mut progress) = (0, 0, false);
-    wait("the uploads", || {
-        let uploads = rclone::uploads(&mount.remote, true, RC_TIMEOUT).unwrap();
-        let active = uploads.iter().filter(|u| u.uploading).count();
-        together = together.max(active);
-        waited = waited.max(uploads.len() - active);
-        progress |= uploads.iter().any(|u| u.done.is_some_and(|d| d > 0.0 && d < 1.0));
-        uploads.is_empty() && fs::read_dir(&stored).unwrap().count() == 5
-    });
-    assert_eq!(together, 2, "uploads at once");
-    assert!(waited >= 3 && progress, "waited {waited}, progress {progress}");
-    for i in 0..5 {
-        assert!(fs::read(stored.join(format!("{i}.bin"))).unwrap() == vec![i; 4_000_000]);
-    }
-}
-
-#[test]
-#[ignore = "needs WinFsp"]
-fn a_refused_sign_in_is_not_tried_again() {
-    use std::io::Read;
-    let google = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let token_url = format!("http://{}/token", google.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for stream in google.incoming() {
-            let mut stream = stream.unwrap();
-            let _ = stream.read(&mut [0; 8192]);
-            let _ = stream.write_all(
-                b"HTTP/1.0 400 Bad Request\r\nContent-Type: application/json\r\n\r\n\
-                  {\"error\":\"invalid_grant\"}",
-            );
-        }
-    });
+fn what_google_refuses_is_told_and_not_tried_again() {
     let sandbox = Sandbox::new("refused");
-    let mut request = rclone::sign_in_request(&client("s"));
-    request["parameters"]["token_url"] = json!(token_url);
-    request["parameters"]["config_refresh_token"] = json!("false");
-    request["parameters"]["token"] = json!(
-        r#"{"access_token":"a","token_type":"Bearer","refresh_token":"b","expiry":"2020-01-01T00:00:00Z"}"#
-    );
-    sandbox.configure(&request);
-    let letter = ('D'..='L').rev().find(|l| !win::drive_exists(*l)).unwrap();
-    Settings { letter, ..Settings::default() }.save(&sandbox.0.dir).unwrap();
-    let handle = Handle::start(sandbox.0.clone(), || {});
+    // Not the letter that the other test may have.
+    let letter = ('D'..='L').rev().find(|letter| !win::drive_exists(*letter)).unwrap();
+    let settings = Settings { letter, mount_on_start: true, ..Settings::default() };
+    settings.save(&sandbox.paths.dir).unwrap();
+    sandbox.fake.state().refuse_token = Some("invalid_grant");
+    let handle = sandbox.start();
     wait("the refusal", || handle.state().sign_in_expired);
-    wait("the stop", || handle.state().status == Status::Stopped);
+    reaches(&handle, Status::Stopped);
     assert_eq!(handle.state().message.as_deref(), Some(SIGN_IN_AGAIN));
+
+    sandbox.fake.state().refuse_token = None;
+    sandbox.fake.fail("GET /drive", 1, How::Refuse(403, "accessNotConfigured"));
+    handle.send(Command::Mount);
+    wait("the page", || handle.state().enable_drive.is_some());
+    reaches(&handle, Status::Stopped);
+    let page = handle.state().enable_drive.unwrap();
+    assert!(page.starts_with("https://console.cloud.google.com/") && page.ends_with("=123"), "{page}");
+
+    // Refused while it is mounted: the drive stays, for what is in the cache.
+    handle.send(Command::Mount);
+    reaches(&handle, Status::Mounted);
+    wait("the good news", || handle.state().online == Some(true));
+    sandbox.fake.fail("GET /drive/v3/changes", 2, How::Refuse(401, "authError"));
+    sandbox.fake.state().refuse_token = Some("invalid_grant");
+    wait("the refusal", || handle.state().sign_in_expired);
+    assert_eq!(handle.state().status, Status::Mounted);
+    quit(&handle);
 }
 
-/// Signs in against a stand-in for Google on loopback, and finds the token only encrypted.
+/// The whole way through the real browser, with a stand-in for Google on this PC.
 #[test]
 #[ignore = "opens a page in the browser"]
-fn signing_in_stores_the_token_encrypted() {
-    use std::io::Read;
-    use std::net::{TcpListener, TcpStream};
-    let google = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", google.local_addr().unwrap());
-    let (pages, page) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for stream in google.incoming() {
-            let mut stream = stream.unwrap();
-            let mut buffer = [0; 8192];
-            let n = stream.read(&mut buffer).unwrap();
-            let request = String::from_utf8_lossy(&buffer[..n]).into_owned();
-            let answer = if let Some(query) = request.strip_prefix("GET /auth?") {
-                let state = query.split(['&', ' ']).find(|p| p.starts_with("state=")).unwrap();
-                // In place of the browser, to see the page that rclone answers with.
-                let mut back = TcpStream::connect("127.0.0.1:53682").unwrap();
-                write!(back, "GET /?code=c&{state} HTTP/1.0\r\n\r\n").unwrap();
-                let mut answer = String::new();
-                back.read_to_string(&mut answer).unwrap();
-                pages.send(answer.clone()).unwrap();
-                answer
-            } else {
-                let token = json!({
-                    "access_token": "plain-a", "refresh_token": "plain-r",
-                    "token_type": "Bearer", "expires_in": 3600,
-                });
-                format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{token}")
-            };
-            let _ = stream.write_all(answer.as_bytes());
-        }
-    });
-    let sandbox = Sandbox::new("sign-in");
-    let mut request = rclone::sign_in_request(&client("plain-s"));
-    request["parameters"]["auth_url"] = json!(format!("{base}/auth"));
-    request["parameters"]["token_url"] = json!(format!("{base}/token"));
-    let text = sandbox.configure(&request);
-    let page = page.recv().unwrap();
-    assert!(page.contains("text/html") && page.contains("You’re signed in"), "{page}");
-    assert!(text.contains("RCLONE_ENCRYPT_V0:") && !text.contains("plain"), "{text}");
-    let password = win::read_secret(&sandbox.0.credential).unwrap().unwrap();
-    let shown = std::process::Command::new(&sandbox.0.rclone)
-        .args(["config", "dump", "--config"])
-        .arg(sandbox.0.config())
-        .env("RCLONE_CONFIG_PASS", password)
-        .output()
-        .unwrap();
-    let shown = String::from_utf8_lossy(&shown.stdout);
-    assert_eq!(Client::saved(&sandbox.0).unwrap().secret, "plain-s");
-    assert!(shown.contains("plain-r") && shown.contains(r#""scope": "drive""#), "{shown}");
+fn signing_in_works_with_the_browser_of_this_pc() {
+    let sandbox = Sandbox::new("browser");
+    win::delete_secret(&sandbox.paths.credential).unwrap();
+    let handle = Handle::start(Paths { open: win::open, ..sandbox.paths.clone() }, || {});
+    handle.send(Command::SignIn(Some(sandbox.fake.account().client)));
+    wait("the sign-in", || sandbox.paths.signed_in());
+    assert_eq!(Account::saved(&sandbox.paths.credential).unwrap().refresh_token, "refresh");
+    quit(&handle);
 }

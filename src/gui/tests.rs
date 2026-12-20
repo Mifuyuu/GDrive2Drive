@@ -18,14 +18,17 @@ impl App for View {
 
 fn view(name: &str, state: State, built_in: Option<Client>) -> Harness<View> {
     let dir = std::env::temp_dir().join(format!("g2d-gui-{name}-{}", std::process::id()));
-    let paths = crate::rclone::Paths {
+    let paths = crate::supervisor::Paths {
         dir: dir.clone(),
-        rclone: "none".into(),
         credential: format!("GDrive2Drive-test-gui-{name}"),
+        google: Default::default(),
+        open: |_| {},
     };
     let icon = Bitmap::from_png(include_bytes!("../../assets/icon.png")).unwrap();
-    let gui = Gui::new(Handle::start(paths, || {}), Settings::default(), dir, icon, built_in);
-    Harness::with(Setup::new().size(520, 1200), View { gui, state })
+    let updater = Updater::start(dir.clone(), false, || {});
+    let handle = Handle::start(paths, || {});
+    let gui = Gui::new(handle, updater, Settings::default(), dir, icon, built_in);
+    Harness::with(Setup::new().size(520, 1500), View { gui, state })
 }
 
 fn mounted() -> State {
@@ -87,6 +90,38 @@ fn only_connecting_is_shown_until_it_is_done() {
 }
 
 #[test]
+fn an_update_is_offered_as_far_as_it_is() {
+    let mut view = view("updates", mounted(), None);
+    view.get(Role::Label, &format!("This is version {VERSION}."));
+    let new: update::Release =
+        serde_json::from_str(r#"{"version":"9.0.0","url":"","sha256":""}"#).unwrap();
+    for (update, text, button) in [
+        (Update::Latest, format!("Version {VERSION} is the latest."), "Check for updates"),
+        (Update::Failed("No network".into()), "Cannot update. No network".into(), "Check for updates"),
+        // The tests are no installed copy.
+        (
+            Update::Available(new.clone()),
+            format!("Version 9.0.0 is available. This is {VERSION}."),
+            "Open download page",
+        ),
+        (
+            Update::Ready(new),
+            "Version 9.0.0 is ready. Installing it unmounts the drive for a moment.".into(),
+            "Update and restart",
+        ),
+    ] {
+        view.app.gui.updater.set(update);
+        view.frame();
+        view.get(Role::Label, &text);
+        view.get(Role::Button, button);
+        save(&format!("update {button}"), &view);
+    }
+    assert!(!view.app.gui.updater.installs_on_exit());
+    view.click(Role::Button, "Update and restart");
+    assert!(view.app.gui.updater.installs_on_exit());
+}
+
+#[test]
 fn the_terms_and_the_privacy_notice_can_be_read() {
     let mut connect = view("legal", State::default(), None);
     for (link, heading) in [("Terms", "No warranty"), ("Privacy", "Who receives data")] {
@@ -119,12 +154,12 @@ fn a_built_in_key_leaves_one_button() {
 
 #[test]
 fn the_queue_tells_the_state_of_each_file() {
-    let upload = |name: &str, uploading, done, tries| Upload {
+    let upload = |name: &str, uploading, done, failed| Upload {
         name: name.into(),
         size: 3 << 20,
         uploading,
         done,
-        tries,
+        failed,
     };
     let mut uploads = vec![
         upload("a", true, Some(0.456), 1),

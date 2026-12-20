@@ -1,24 +1,53 @@
-//! Keeps the mount as the user wants it: one thread owns rclone and reports its real state.
+//! Keeps the mount as the user wants it: one thread decides, and reports the real state. What may
+//! take long runs on threads of its own, which tell how it ended.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-use crate::rclone::{self, Client, Paths, REMOTE, Rclone, Remote, Upload};
+use crate::drive::{Drive, Error, Storage};
+use crate::sign_in::{Account, Client, Google, sign_in};
+use crate::vfs::{self, News, Upload, Vfs};
 use crate::win;
+use crate::winfsp::{self, Mount};
 
-const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(20);
-const RC_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCOUNT_CHECK_EVERY: Duration = Duration::from_secs(300);
+/// Programs often write a file in several goes.
+const UPLOAD_DELAY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How often Google is asked what changed elsewhere.
+const POLL_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// Disk space that the cache leaves to others.
+const SPARE: u64 = 1 << 30;
 const LOG_LINES: usize = 200;
+
+/// What the app uses on this PC and elsewhere. Tests have their own.
+#[derive(Clone)]
+pub struct Paths {
+    pub dir: PathBuf,
+    /// The Credential Manager entry that holds the sign-in.
+    pub credential: String,
+    pub google: Google,
+    /// Shows a page in the browser.
+    pub open: fn(&str),
+}
+
+impl Paths {
+    pub fn cache(&self) -> PathBuf {
+        self.dir.join("cache")
+    }
+
+    pub fn signed_in(&self) -> bool {
+        // If Windows cannot tell, as may be right after a login, it counts as there.
+        !matches!(win::read_secret(&self.credential), Ok(None))
+    }
+}
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -26,11 +55,12 @@ pub struct Settings {
     pub letter: char,
     pub mount_on_start: bool,
     pub cache_gb: u32,
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { letter: 'G', mount_on_start: true, cache_gb: 5 }
+        Settings { letter: 'G', mount_on_start: true, cache_gb: 5, auto_update: true }
     }
 }
 
@@ -78,15 +108,10 @@ fn save_days(dir: &Path, days: &Days) -> std::io::Result<()> {
     fs::rename(new, dir.join("uploaded.json"))
 }
 
-/// Adds the finished uploads that were not `counted` yet.
-fn add_uploads(days: &mut Days, finished: &[(String, u64)], counted: &[(String, u64)]) {
-    for upload in finished.iter().filter(|u| !counted.contains(u)) {
-        // rclone gives local times, which start with the date.
-        let Some(day) = upload.0.get(..10) else { continue };
-        let day = days.entry(day.into()).or_default();
-        day.files += 1;
-        day.bytes += upload.1;
-    }
+fn add_upload(days: &mut Days, day: String, bytes: u64) {
+    let day = days.entry(day).or_default();
+    day.files += 1;
+    day.bytes += bytes;
     while days.len() > DAYS_KEPT {
         days.pop_first();
     }
@@ -98,32 +123,10 @@ pub enum Status {
     Stopped,
     SigningIn,
     Starting,
-    /// rclone runs, its file system answers and the drive letter is there.
+    /// Windows can list the drive.
     Mounted,
     Retrying,
     Stopping,
-}
-
-/// The storage of the Google account, which Drive shares with Photos and Gmail.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Storage {
-    pub drive: u64,
-    /// Photos and Gmail; Google gives them only together.
-    pub other: u64,
-    /// What is left for all of them, and the limit, if there is one.
-    pub free: Option<(u64, u64)>,
-}
-
-impl Storage {
-    fn from(about: &Value) -> Option<Storage> {
-        // Nothing is free, rather than less, when the account is over its limit.
-        let size = |name: &str| about[name].as_i64().map(|size| size.max(0) as u64);
-        Some(Storage {
-            drive: size("used")?,
-            other: size("other").unwrap_or(0),
-            free: size("free").zip(size("total")),
-        })
-    }
 }
 
 #[derive(Clone, Default)]
@@ -166,9 +169,20 @@ pub enum Command {
 
 enum Event {
     Command(Command),
-    Exited(u64),
-    Account(u64, Result<Value, String>),
-    SignedIn(u64, Result<Value, String>),
+    Mounted(u64, Result<Mount, Error>),
+    Unmounted(u64),
+    SignedIn(u64, Result<Account, String>),
+    News(u64, News),
+}
+
+/// What there is at the moment.
+enum Now {
+    Nothing,
+    /// A thread mounts or signs in, until it is done or this is set.
+    Working(Arc<AtomicBool>),
+    Mounted(Mount),
+    /// A thread is ending one of the two.
+    Ending,
 }
 
 /// What other threads use to reach the supervisor.
@@ -244,20 +258,16 @@ impl Handle {
             settings,
             shared,
             events,
-            process: None,
+            now: Now::Nothing,
             run: 0,
-            output: Arc::default(),
             wanted: false,
             quitting: false,
             sign_in: None,
             signing_out: false,
-            counted: Vec::new(),
             failures: 0,
-            missed: 0,
+            problem: None,
             watched: false,
-            started: Instant::now(),
             next: None,
-            account_checked: None,
         };
         std::thread::spawn(move || supervisor.run(&inbox));
         handle
@@ -269,11 +279,9 @@ struct Supervisor {
     settings: Settings,
     shared: Arc<Shared>,
     events: Sender<Event>,
-    process: Option<Rclone>,
-    /// Counts the processes started, so that news of an earlier one is told apart.
+    now: Now,
+    /// Counts the threads started, so that news of an earlier one is told apart.
     run: u64,
-    /// The end of what the process logged.
-    output: Arc<Mutex<String>>,
     /// Whether the user wants the drive mounted.
     wanted: bool,
     quitting: bool,
@@ -281,16 +289,12 @@ struct Supervisor {
     sign_in: Option<Client>,
     /// A sign-out waits for the mount to stop.
     signing_out: bool,
-    /// The finished uploads that rclone told of last time.
-    counted: Vec<(String, u64)>,
     failures: u32,
-    /// Checks in a row that a working mount did not pass.
-    missed: u32,
+    /// The message about an upload, which goes when no upload fails any more.
+    problem: Option<String>,
     watched: bool,
-    started: Instant,
     /// When to act without an event.
     next: Option<Instant>,
-    account_checked: Option<Instant>,
 }
 
 impl Supervisor {
@@ -306,9 +310,15 @@ impl Supervisor {
             };
             match event {
                 Ok(Event::Command(command)) => self.command(command),
-                Ok(Event::Exited(run)) if run == self.run => self.exited(),
-                Ok(Event::Account(run, answer)) if run == self.run => self.account(answer),
-                Ok(Event::SignedIn(run, answer)) if run == self.run => self.signed_in(answer),
+                Ok(Event::Mounted(run, result)) if run == self.run => self.mounted(result),
+                Ok(Event::SignedIn(run, result)) if run == self.run => self.signed_in(result),
+                Ok(Event::Unmounted(run)) if run == self.run => {
+                    self.now = Now::Nothing;
+                    self.stopped();
+                }
+                // Also from a mount that has ended, as it has arrived.
+                Ok(Event::News(_, News::Uploaded(bytes))) => self.uploaded(bytes),
+                Ok(Event::News(run, news)) if run == self.run => self.news(news),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => {
                     self.next = None;
@@ -316,7 +326,7 @@ impl Supervisor {
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            if self.quitting && self.process.is_none() {
+            if self.quitting && matches!(self.now, Now::Nothing) {
                 self.update(|s| s.finished = true);
                 return;
             }
@@ -352,7 +362,7 @@ impl Supervisor {
             Command::Mount => {
                 self.wanted = true;
                 self.failures = 0;
-                if self.process.is_none() {
+                if matches!(self.now, Now::Nothing) {
                     self.mount();
                 }
             }
@@ -361,7 +371,7 @@ impl Supervisor {
                 self.stop();
             }
             Command::SignIn(client) => {
-                match client.map_or_else(|| Client::saved(&self.paths), Ok) {
+                match client.map_or_else(|| self.saved().map(|account| account.client), Ok) {
                     Ok(client) => {
                         self.sign_in = Some(client);
                         self.stop();
@@ -393,56 +403,114 @@ impl Supervisor {
         }
     }
 
-    fn start(&mut self, config: &Path, args: &[String]) -> Result<(), String> {
+    fn saved(&self) -> Result<Account, String> {
+        Account::saved(&self.paths.credential)
+    }
+
+    /// Begins work on another thread. The flag, once set, ends it early.
+    fn work(&mut self, status: Status) -> (u64, Sender<Event>, Arc<AtomicBool>) {
         self.run += 1;
-        let (run, events, shared) = (self.run, self.events.clone(), self.shared.clone());
-        self.output = Arc::default();
-        let output = self.output.clone();
-        let line = move |text: &str| {
-            // The sign-in address carries a one-time code; it does not belong in a log.
-            if text.is_empty() || text.contains("state=") {
-                return;
-            }
-            let mut output = output.lock().unwrap_or_else(|e| e.into_inner());
-            if output.len() > 10_000 {
-                output.clear();
-            }
-            output.push_str(text);
-            output.push('\n');
-            drop(output);
-            shared.log(&format!("[rclone] {}", without_date(text)));
-        };
-        let exited = move || {
-            let _ = events.send(Event::Exited(run));
-        };
-        self.process = Some(rclone::start(&self.paths, config, args, line, exited)?);
-        self.started = Instant::now();
-        Ok(())
+        self.next = None;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.now = Now::Working(stop.clone());
+        self.update(|s| {
+            s.status = status;
+            s.enable_drive = None;
+        });
+        (self.run, self.events.clone(), stop)
     }
 
     fn mount(&mut self) {
-        if !self.paths.signed_in() {
-            return self.give_up("Sign in to Google first.".into());
+        match win::read_secret(&self.paths.credential) {
+            Ok(Some(_)) => {}
+            Ok(None) => return self.give_up("Sign in to Google first.".into()),
+            Err(e) => return self.retry(format!("Windows Credential Manager: {e}")),
         }
-        if !winfsp_installed() {
+        if !winfsp::installed() {
             return self.give_up("WinFsp is not installed. The drive needs it.".into());
         }
         let letter = self.settings.letter;
         if win::drive_exists(letter) {
             return self.retry(format!("Drive {letter}: is already in use."));
         }
-        let args = rclone::mount_args(&self.paths, letter, self.settings.cache_gb);
+        let account = match self.saved() {
+            Ok(account) => account,
+            Err(message) => return self.give_up(message),
+        };
         self.shared.log(&format!("Mounting {letter}:"));
-        match self.start(&self.paths.config(), &args) {
-            Ok(()) => {
-                self.update(|s| {
-                    s.status = Status::Starting;
-                    s.enable_drive = None;
-                });
-                self.after(Duration::from_millis(250));
-            }
-            Err(message) => self.give_up(message),
+        let options = vfs::Options {
+            dir: self.paths.cache(),
+            limit: u64::from(self.settings.cache_gb) << 30,
+            spare: SPARE,
+            delay: UPLOAD_DELAY,
+            poll: POLL_EVERY,
+        };
+        let (run, events, stop) = self.work(Status::Starting);
+        let (google, shared, sender) =
+            (self.paths.google.clone(), self.shared.clone(), self.events.clone());
+        let tell = move |news| match news {
+            News::Log(line) => shared.log(&line),
+            news => drop(sender.send(Event::News(run, news))),
+        };
+        let start = move || {
+            let vfs = Vfs::start(Drive::new(google, account, stop)?, options, tell)?;
+            let mount = Mount::new(vfs.clone(), letter).map_err(|message| {
+                vfs.join();
+                Error::Other(message)
+            })?;
+            // Through Windows, as any program would: only then it counts as mounted.
+            fs::read_dir(format!("{letter}:\\"))
+                .map_err(|e| Error::Other(format!("The drive does not open: {e}")))?;
+            Ok(mount)
+        };
+        std::thread::spawn(move || events.send(Event::Mounted(run, start())));
+    }
+
+    fn mounted(&mut self, result: Result<Mount, Error>) {
+        if matches!(self.now, Now::Ending) {
+            return match result {
+                Ok(mount) => self.unmount(mount),
+                Err(_) => {
+                    self.now = Now::Nothing;
+                    self.stopped();
+                }
+            };
         }
+        match result {
+            Ok(mount) => {
+                self.now = Now::Mounted(mount);
+                self.failures = 0;
+                self.shared.log(&format!("{}: is mounted", self.settings.letter));
+                self.update(|s| {
+                    s.status = Status::Mounted;
+                    s.message = None;
+                    s.not_uploaded = 0;
+                });
+                self.check();
+            }
+            Err(error) => {
+                self.now = Now::Nothing;
+                match error {
+                    Error::SignIn => {
+                        self.update(|s| s.sign_in_expired = true);
+                        self.give_up(SIGN_IN_AGAIN.into());
+                    }
+                    Error::Disabled(page) => {
+                        self.give_up(DRIVE_IS_OFF.into());
+                        self.update(|s| s.enable_drive = Some(page));
+                    }
+                    error => self.retry(format!("{}.", error.to_string().trim_end_matches('.'))),
+                }
+            }
+        }
+    }
+
+    fn unmount(&mut self, mount: Mount) {
+        let (run, events) = (self.run, self.events.clone());
+        std::thread::spawn(move || {
+            drop(mount);
+            events.send(Event::Unmounted(run))
+        });
     }
 
     fn retry(&mut self, message: String) {
@@ -456,34 +524,34 @@ impl Supervisor {
         self.after(delay);
     }
 
-    /// Asks rclone to unmount and leave; [`Self::due`] ends it if it does not.
+    /// Ends the mount, or what is under way; [`Self::stopped`] goes on from there.
     fn stop(&mut self) {
-        let Some(process) = &self.process else {
-            return self.stopped();
-        };
-        if self.status() == Status::Stopping {
-            return;
+        match std::mem::replace(&mut self.now, Now::Ending) {
+            Now::Nothing => {
+                self.now = Now::Nothing;
+                return self.stopped();
+            }
+            Now::Ending => return,
+            Now::Working(stop) => stop.store(true, Ordering::Relaxed),
+            Now::Mounted(mount) => self.unmount(mount),
         }
-        let remote = process.remote.clone();
-        self.count_uploads(&remote);
-        let _ = remote.call("core/quit", &json!({}), RC_TIMEOUT);
         self.update(|s| s.status = Status::Stopping);
         self.after(STOP_TIMEOUT);
     }
 
-    /// What to do once no process runs.
+    /// What to do once nothing runs.
     fn stopped(&mut self) {
         self.next = None;
         if std::mem::take(&mut self.signing_out) {
             return self.sign_out();
         }
         if let Some(client) = self.sign_in.take() {
-            return self.begin_sign_in(&client);
+            return self.begin_sign_in(client);
         }
         if self.wanted {
             return self.mount();
         }
-        let waiting = rclone::files_not_uploaded(&self.paths.cache());
+        let waiting = vfs::not_uploaded(&self.paths.cache());
         self.update(|s| {
             s.status = Status::Stopped;
             s.online = None;
@@ -499,217 +567,108 @@ impl Supervisor {
         self.shared.log("Stopped");
     }
 
-    fn exited(&mut self) {
-        let before = self.status();
-        self.process = None;
-        if before == Status::Stopping {
-            return self.stopped();
-        }
-        let output = self.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let words = last_words(&output);
-        let first = words.lines().next().unwrap_or_default();
-        let reason = format!("rclone ended unexpectedly. {first}");
-        if before == Status::SigningIn {
-            return self.give_up(reason);
-        }
-        self.update(|s| {
-            s.online = None;
-            s.uploads.clear();
-        });
-        if sign_in_refused(words) {
-            self.update(|s| s.sign_in_expired = true);
-            return self.give_up(SIGN_IN_AGAIN.into());
-        }
-        if let Some(page) = drive_is_off(words) {
-            self.give_up("The Google Drive API is off in your Google project.".into());
-            return self.update(|s| s.enable_drive = Some(page));
-        }
-        self.retry(reason);
-    }
-
     /// A moment set with [`Self::after`] has come.
     fn due(&mut self) {
         match self.status() {
             Status::Retrying => self.mount(),
-            Status::Starting | Status::Mounted => self.check(),
+            Status::Mounted => self.check(),
             Status::Stopping => {
-                self.shared.log("rclone did not stop in time and was ended");
-                // Dropping it kills it; what it had not uploaded is in the cache.
-                self.process = None;
+                self.shared.log("The drive did not stop in time");
+                // What it had not uploaded is in the cache.
+                self.now = Now::Nothing;
                 self.run += 1;
                 self.stopped();
             }
-            Status::Stopped | Status::SigningIn => {}
+            Status::Stopped | Status::SigningIn | Status::Starting => {}
         }
     }
 
-    /// Adds what was uploaded since the last time to the totals of the days.
-    fn count_uploads(&mut self, remote: &Remote) {
-        let Ok(finished) = rclone::finished_uploads(remote, RC_TIMEOUT) else { return };
-        let before = self.shared.state().uploaded.clone();
-        let mut uploaded = before.clone();
-        add_uploads(&mut uploaded, &finished, &self.counted);
-        self.counted = finished;
-        if uploaded == before {
-            return;
-        }
+    /// Adds a file to the total of today.
+    fn uploaded(&mut self, bytes: u64) {
+        let mut uploaded = self.shared.state().uploaded.clone();
+        add_upload(&mut uploaded, win::date(0).0, bytes);
         if let Err(e) = save_days(&self.paths.dir, &uploaded) {
             self.shared.log(&format!("Cannot save the uploads per day: {e}"));
         }
         self.update(|s| s.uploaded = uploaded);
     }
 
-    /// Finds out whether the mount works, and how many files wait for upload.
+    /// Finds out whether the drive is still there, and which files wait for upload.
     fn check(&mut self) {
-        let Some(process) = &self.process else { return };
-        let remote = process.remote.clone();
+        let Now::Mounted(mount) = &self.now else { return };
         let letter = self.settings.letter;
-        // The letter comes last, and asking before that only fills the log.
-        let uploads = if win::drive_exists(letter) {
-            rclone::uploads(&remote, self.watched, RC_TIMEOUT)
-        } else {
-            Err(format!("Drive {letter}: is gone."))
-        };
-        let was_mounted = self.status() == Status::Mounted;
-        if let Err(reason) = &uploads {
-            if !was_mounted && self.started.elapsed() < READY_TIMEOUT {
-                return self.after(Duration::from_millis(250));
-            }
-            // A busy rclone may miss one answer; ending it then would break transfers.
-            self.missed += 1;
-            if was_mounted && self.missed < 3 {
-                return self.after(Duration::from_secs(5));
-            }
-            self.process = None;
-            self.run += 1;
-            return self.retry(if was_mounted {
-                format!("The drive does not respond. {reason}")
-            } else {
-                // Without a network rclone waits for Google instead of ending.
-                "The drive did not appear in time. Is this PC online?".into()
-            });
+        if !win::drive_exists(letter) {
+            self.shared.log(&format!("Drive {letter}: is gone. Mounting it again."));
+            return self.stop();
         }
-        self.missed = 0;
-        self.count_uploads(&remote);
-        let uploads = uploads.unwrap_or_default();
-        let uploading = !uploads.is_empty();
-        if !was_mounted || self.shared.state().uploads != uploads {
+        let uploads = mount.vfs().uploads();
+        let solved = uploads.iter().all(|upload| upload.failed == 0);
+        let solved = if solved { self.problem.take() } else { None };
+        if solved.is_some() || self.shared.state().uploads != uploads {
             self.update(|s| {
-                s.status = Status::Mounted;
                 s.uploads = uploads;
-                s.not_uploaded = 0;
-                if !was_mounted {
+                if solved.is_some() && s.message == solved {
                     s.message = None;
                 }
             });
         }
-        if !was_mounted {
-            self.failures = 0;
-            self.account_checked = None;
-            self.shared.log(&format!("{letter}: is mounted"));
-        }
-        if self.account_checked.is_none_or(|at| at.elapsed() >= ACCOUNT_CHECK_EVERY) {
-            self.account_checked = Some(Instant::now());
-            let (run, events) = (self.run, self.events.clone());
-            let shared = self.shared.state().account.is_none().then(|| self.shared.clone());
-            // On its own thread: without a network it takes a while to fail.
-            std::thread::spawn(move || {
-                let body = json!({ "fs": REMOTE });
-                let mut answer = remote.call("operations/about", &body, Duration::from_secs(120));
-                if let (Ok(about), Some(shared)) = (&mut answer, shared) {
-                    match rclone::account(&remote, Duration::from_secs(60)) {
-                        Ok(account) => about["account"] = account.into(),
-                        Err(e) => shared.log(&format!("Cannot tell which account it is: {e}")),
-                    }
-                }
-                let _ = events.send(Event::Account(run, answer));
-            });
-        }
-        self.after(Duration::from_secs(match (self.watched, uploading) {
-            (true, _) => 1,
-            (false, true) => 5,
-            (false, false) => 60,
-        }));
+        self.after(Duration::from_secs(if self.watched { 1 } else { 60 }));
     }
 
-    fn account(&mut self, answer: Result<Value, String>) {
-        match answer {
-            Ok(about) => self.update(|s| {
+    fn news(&mut self, news: News) {
+        match news {
+            News::Problem(message) => {
+                self.problem = Some(message.clone());
+                self.update(|s| s.message = Some(message));
+            }
+            News::Account(storage, account) => self.update(|s| {
+                s.storage = Some(storage);
+                s.account = Some(account).filter(|account| !account.is_empty());
+            }),
+            News::Google(Ok(())) if self.shared.state().online == Some(true) => {}
+            News::Google(Ok(())) => self.update(|s| {
                 if s.online == Some(false) {
                     s.message = None;
                 }
                 s.online = Some(true);
                 s.sign_in_expired = false;
-                s.storage = Storage::from(&about);
-                if let Some(account) = about["account"].as_str() {
-                    s.account = Some(account.into());
-                }
+                s.enable_drive = None;
             }),
-            Err(error) => {
-                let refused = sign_in_refused(&error);
+            News::Google(Err(error)) => {
                 self.shared.log(&format!("Google Drive does not answer: {error}"));
                 self.update(|s| {
                     s.online = Some(false);
-                    s.sign_in_expired = refused;
-                    s.message = Some(if refused {
-                        SIGN_IN_AGAIN.into()
-                    } else {
-                        "Google Drive cannot be reached. Changes are kept on this PC and upload \
-                         when it is back."
-                            .into()
+                    s.sign_in_expired = error == Error::SignIn;
+                    s.message = Some(match &error {
+                        Error::SignIn => SIGN_IN_AGAIN.into(),
+                        Error::Disabled(_) => DRIVE_IS_OFF.into(),
+                        _ => OFFLINE.into(),
                     });
+                    s.enable_drive =
+                        if let Error::Disabled(page) = error { Some(page) } else { None };
                 });
-                // Sooner than usual, to notice that the network is back.
-                self.account_checked = Instant::now()
-                    .checked_sub(ACCOUNT_CHECK_EVERY - Duration::from_secs(50))
-                    .or(self.account_checked);
             }
+            News::Log(_) | News::Uploaded(_) => {}
         }
     }
 
-    fn begin_sign_in(&mut self, client: &Client) {
-        // Written beside the old one, which stays in use if this does not succeed.
-        let config = self.paths.dir.join("rclone.conf.new");
-        let ready = rclone::create_encrypted_config(&self.paths, &config)
-            .and_then(|()| self.start(&config, &["rcd".into()]));
-        if let Err(message) = ready {
-            return self.give_up(message);
-        }
-        self.update(|s| {
-            s.status = Status::SigningIn;
-            s.message = None;
-            s.enable_drive = None;
-        });
+    fn begin_sign_in(&mut self, client: Client) {
+        self.update(|s| s.message = None);
+        let (run, events, cancel) = self.work(Status::SigningIn);
         self.shared.log("Waiting for the sign-in in the browser");
-        let Some(process) = &self.process else { return };
-        let (remote, run, events) = (process.remote.clone(), self.run, self.events.clone());
-        let request = rclone::sign_in_request(client);
+        let (google, open) = (self.paths.google.clone(), self.paths.open);
         std::thread::spawn(move || {
-            let up = (0..40).any(|_| {
-                std::thread::sleep(Duration::from_millis(250));
-                remote.call("rc/noop", &json!({}), RC_TIMEOUT).is_ok()
-            });
-            let answer = if up {
-                remote.call("config/create", &request, Duration::from_secs(900))
-            } else {
-                Err("rclone did not start in time.".into())
-            };
-            let _ = events.send(Event::SignedIn(run, answer));
+            events.send(Event::SignedIn(run, sign_in(&google, &client, &open, &cancel)))
         });
     }
 
-    fn signed_in(&mut self, answer: Result<Value, String>) {
-        if self.status() != Status::SigningIn {
-            return;
+    fn signed_in(&mut self, result: Result<Account, String>) {
+        let cancelled = matches!(self.now, Now::Ending);
+        self.now = Now::Nothing;
+        if cancelled {
+            return self.stopped();
         }
-        // It has nothing more to do, and holds no mount.
-        self.process = None;
-        self.run += 1;
-        let new = self.paths.dir.join("rclone.conf.new");
-        let saved = answer.and_then(|_| {
-            fs::rename(&new, self.paths.config()).map_err(|e| format!("Cannot save it: {e}"))
-        });
-        match saved {
+        match result.and_then(|account| account.save(&self.paths.credential)) {
             Ok(()) => {
                 self.shared.log("Signed in");
                 self.update(|s| {
@@ -726,19 +685,19 @@ impl Supervisor {
     }
 
     fn sign_out(&mut self) {
-        let waiting = rclone::files_not_uploaded(&self.paths.cache());
+        let waiting = vfs::not_uploaded(&self.paths.cache());
         if waiting > 0 {
             let message = format!(
                 "Not signed out: {waiting} file(s) are not uploaded yet and would be lost. Keep \
                  the drive mounted until they are done."
             );
-            if self.process.is_none() {
+            if matches!(self.now, Now::Nothing) {
                 return self.give_up(message);
             }
             // The mount goes on, as it is what uploads them.
             return self.update(|s| s.message = Some(message));
         }
-        if self.process.is_some() {
+        if !matches!(self.now, Now::Nothing) {
             self.signing_out = true;
             return self.stop();
         }
@@ -746,9 +705,6 @@ impl Supervisor {
         let cache = self.paths.cache();
         if cache.exists() {
             problems.extend(fs::remove_dir_all(cache).err());
-        }
-        if self.paths.signed_in() {
-            problems.extend(fs::remove_file(self.paths.config()).err());
         }
         problems.extend(win::delete_secret(&self.paths.credential).err());
         let signed_in = self.paths.signed_in();
@@ -769,54 +725,13 @@ impl Supervisor {
 const SIGN_IN_AGAIN: &str =
     "Google no longer accepts the saved sign-in. Sign in again with the same account.";
 
-fn sign_in_refused(error: &str) -> bool {
-    ["invalid_grant", "invalid_client", "unauthorized_client", "empty token found"]
-        .iter()
-        .any(|sign| error.contains(sign))
-}
-
-/// The page that turns on the Drive API, if `error` says that it is off.
-fn drive_is_off(error: &str) -> Option<String> {
-    if !error.contains("accessNotConfigured") && !error.contains("has not been used in project") {
-        return None;
-    }
-    let mut page = "https://console.cloud.google.com/apis/library/drive.googleapis.com".to_string();
-    // Only the digits: the rest of the message does not belong in an address to open.
-    let project = error.split("project=").nth(1).unwrap_or_default();
-    let project: String = project.chars().take_while(char::is_ascii_digit).collect();
-    if !project.is_empty() {
-        page += &format!("?project={project}");
-    }
-    Some(page)
-}
-
-/// Why rclone ended: its fatal error, which can have several lines, or else its last line other
-/// than the refusal of a remote control call, which does not end it.
-fn last_words(output: &str) -> &str {
-    const FATAL: &str = "CRITICAL: ";
-    match output.rfind(FATAL) {
-        Some(at) => output[at + FATAL.len()..].trim_end(),
-        None => {
-            let mut lines = output.trim_end().rsplit('\n');
-            without_date(lines.find(|line| !line.contains("ERROR : rc: ")).unwrap_or_default())
-        }
-    }
-}
+const DRIVE_IS_OFF: &str = "The Google Drive API is off in your Google project.";
+const OFFLINE: &str = "Google Drive cannot be reached. Changes are kept on this PC and upload when \
+                       it is back.";
 
 /// 5 s, 10 s, 20 s… up to 5 minutes.
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs((5 << failures.min(6)).min(300))
-}
-
-/// rclone's line without its "2026/01/31 12:00:00 " and level, as the log has its own clock.
-fn without_date(line: &str) -> &str {
-    let rest = line.get(20..).filter(|_| line.as_bytes().get(4) == Some(&b'/'));
-    rest.unwrap_or(line).trim_start()
-}
-
-pub fn winfsp_installed() -> bool {
-    std::env::var_os("ProgramFiles(x86)")
-        .is_some_and(|p| Path::new(&p).join(r"WinFsp\bin\winfsp-x64.dll").is_file())
 }
 
 #[cfg(test)]

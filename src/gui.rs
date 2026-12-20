@@ -5,11 +5,14 @@ use std::process;
 
 use cpui::{App, Bitmap, Color, FileDialog, Font, IconName, Rect, Sizing, Theme, Ui};
 
-use crate::rclone::{Client, Upload};
+use crate::drive::Storage;
+use crate::sign_in::Client;
 use crate::supervisor::{
-    Command, Days, Handle, Settings, State, Status, Storage, Uploaded, winfsp_installed,
+    Command, Days, Handle, Settings, State, Status, Uploaded,
 };
-use crate::{BACKGROUND, NAME, win};
+use crate::update::{self, Update, Updater, VERSION};
+use crate::vfs::Upload;
+use crate::{BACKGROUND, NAME, win, winfsp};
 
 /// Google's page that makes a project only its owner can use: no review and no weekly sign-in.
 const PERSONAL_PROJECT: &str = "https://console.cloud.google.com/auth/overview/personal";
@@ -18,6 +21,7 @@ const ACCOUNT_ACCESS: &str = "https://myaccount.google.com/connections";
 
 pub struct Gui {
     pub handle: Handle,
+    updater: Updater,
     settings: Settings,
     folder: PathBuf,
     autostart: bool,
@@ -295,13 +299,10 @@ fn switch(ui: &mut Ui<'_>, on: &mut bool, text: &str) -> bool {
 }
 
 /// Opens a folder or a web page the way the user's desktop does.
-fn open(target: impl AsRef<std::ffi::OsStr>) {
-    let _ = process::Command::new("explorer.exe").arg(target).spawn();
-}
-
 impl Gui {
     pub fn new(
         handle: Handle,
+        updater: Updater,
         settings: Settings,
         folder: PathBuf,
         icon: Bitmap,
@@ -309,6 +310,7 @@ impl Gui {
     ) -> Gui {
         Gui {
             handle,
+            updater,
             settings,
             folder,
             autostart: win::autostart(NAME),
@@ -321,7 +323,7 @@ impl Gui {
     }
 
     pub fn open_drive(&self) {
-        open(format!("{}:\\", self.settings.letter));
+        win::open(&format!("{}:\\", self.settings.letter));
     }
 
     fn save(&self) {
@@ -412,7 +414,7 @@ impl Gui {
                             let state = match upload.done {
                                 Some(done) => format!("{:.0}%", done * 100.0),
                                 None if upload.uploading => "Starting".into(),
-                                None if upload.tries > 0 => "Failed, will try again".into(),
+                                None if upload.failed > 0 => "Failed, will try again".into(),
                                 None => "Waiting".into(),
                             };
                             ui.text(format_args!("{} · {state}", size(upload.size))).muted();
@@ -485,7 +487,7 @@ impl Gui {
                     ui.text("One last step: choose Enable on Google's page, then continue here.");
                     ui.row().gap(8).children(|ui| {
                         if ui.button("Open Google's page").icon(IconName::ExternalLink).primary().clicked() {
-                            open(page);
+                            win::open(page);
                         }
                         if ui.button("Continue").clicked() {
                             self.handle.send(Command::Mount);
@@ -523,7 +525,7 @@ impl Gui {
             )
             .muted();
             if ui.button("Open Google's page").icon(IconName::ExternalLink).clicked() {
-                open(PERSONAL_PROJECT);
+                win::open(PERSONAL_PROJECT);
             }
         });
         ui.card().w_fill().gap(12).children(|ui| {
@@ -583,6 +585,62 @@ impl Gui {
         });
     }
 
+    fn updates(&mut self, ui: &mut Ui<'_>, installed: bool) {
+        let update = self.updater.update();
+        let busy = matches!(update, Update::Checking | Update::Downloading(_));
+        ui.card().w_fill().gap(12).children(|ui| {
+            heading(ui, IconName::Refresh, "Updates");
+            match &update {
+                Update::Unchecked => ui.text(format_args!("This is version {VERSION}.")),
+                Update::Checking => ui.text("Looking for a new version…"),
+                Update::Latest => ui.text(format_args!("Version {VERSION} is the latest.")),
+                Update::Available(new) => {
+                    ui.text(format_args!("Version {} is available. This is {VERSION}.", new.version))
+                }
+                Update::Downloading(new) => {
+                    ui.text(format_args!("Downloading version {}…", new.version))
+                }
+                Update::Ready(new) => ui.text(format_args!(
+                    "Version {} is ready. Installing it unmounts the drive for a moment.",
+                    new.version
+                )),
+                Update::Failed(error) => ui.text(format_args!("Cannot update. {error}")),
+            };
+            match update {
+                Update::Available(_) if !installed => {
+                    let page = ui.button("Open download page").icon(IconName::ExternalLink);
+                    if page.primary().clicked() {
+                        win::open(update::PAGE);
+                    }
+                }
+                Update::Available(_) => {
+                    if ui.button("Download").icon(IconName::Download).primary().clicked() {
+                        self.updater.download();
+                    }
+                }
+                Update::Ready(_) => {
+                    let restart = ui.button("Update and restart").icon(IconName::Refresh);
+                    if restart.primary().clicked() {
+                        self.updater.install_on_exit();
+                        self.handle.send(Command::Quit);
+                    }
+                }
+                _ => {
+                    if ui.button("Check for updates").loading(busy).clicked() {
+                        self.updater.check();
+                    }
+                }
+            }
+            if switch(ui, &mut self.settings.auto_update, "Update automatically") {
+                self.save();
+                self.updater.automatic(self.settings.auto_update);
+            }
+            ui.text("Looks once a day, and installs a new version when the app starts.")
+                .text_sm()
+                .muted();
+        });
+    }
+
     fn troubleshooting(&mut self, ui: &mut Ui<'_>, state: &State) {
         ui.card().w_fill().gap(12).children(|ui| {
             heading(ui, IconName::History, "Activity");
@@ -593,17 +651,15 @@ impl Gui {
             });
             ui.row().gap(8).children(|ui| {
                 if ui.button("Open log folder").icon(IconName::Folder).small().clicked() {
-                    open(&self.folder);
+                    win::open(&self.folder.to_string_lossy());
                 }
                 if ui.button("Google account access").icon(IconName::ExternalLink).small().clicked() {
-                    open(ACCOUNT_ACCESS);
+                    win::open(ACCOUNT_ACCESS);
                 }
             });
             ui.text(concat!(
                 "Closing this window keeps the drive mounted. To unmount and quit, use the icon ",
-                "in the notification area. Version ",
-                env!("CARGO_PKG_VERSION"),
-                ". Uses rclone and WinFsp - Windows File System Proxy, Copyright (C) Bill ",
+                "in the notification area. Uses WinFsp - Windows File System Proxy, Copyright (C) Bill ",
                 "Zissimopoulos, https://github.com/winfsp/winfsp"
             ))
             .text_sm()
@@ -647,6 +703,7 @@ impl Gui {
                 }
                 self.account(ui, state);
                 self.startup(ui);
+                self.updates(ui, update::installed());
                 self.troubleshooting(ui, state);
                 legal(ui);
             });
@@ -659,7 +716,7 @@ impl App for Gui {
         let state = self.handle.state();
         ui.column().fill().children(|ui| {
             title_bar(ui, &self.icon);
-            self.page(ui, &state, winfsp_installed());
+            self.page(ui, &state, winfsp::installed());
         });
     }
 }
