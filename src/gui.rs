@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process;
 
-use cpui::{App, Bitmap, Color, FileDialog, Font, IconName, Rect, Sizing, Theme, Ui};
+use cpui::{App, Appearance, Bitmap, Color, FileDialog, Font, IconName, Rect, Sizing, Theme, Ui};
 
 use crate::drive::Storage;
 use crate::sign_in::Client;
@@ -43,6 +43,14 @@ pub fn status_text(status: Status) -> &'static str {
         Status::Mounted => "Mounted",
         Status::Retrying => "Trying again",
         Status::Stopping => "Unmounting",
+    }
+}
+
+pub fn appearance(settings: &Settings) -> Appearance {
+    match settings.dark {
+        None => Appearance::System,
+        Some(false) => Appearance::Light,
+        Some(true) => Appearance::Dark,
     }
 }
 
@@ -399,7 +407,7 @@ impl Gui {
     }
 
     fn uploads(&self, ui: &mut Ui<'_>, uploads: &[Upload]) {
-        const SHOWN: usize = 20;
+        const SHOWN: usize = 5;
         ui.card().w_fill().gap(12).children(|ui| {
             ui.row().gap(8).children(|ui| {
                 ui.icon(IconName::ListOrdered);
@@ -419,8 +427,8 @@ impl Gui {
                             };
                             ui.text(format_args!("{} · {state}", size(upload.size))).muted();
                         });
-                        if let Some(done) = upload.done {
-                            ui.progress(done);
+                        if upload.uploading {
+                            ui.progress(upload.done);
                         }
                     });
                 });
@@ -585,6 +593,22 @@ impl Gui {
         });
     }
 
+    fn theme(&mut self, ui: &mut Ui<'_>) {
+        ui.card().w_fill().gap(12).children(|ui| {
+            heading(ui, IconName::Palette, "Theme");
+            let choice = ui.segmented(&mut self.settings.dark).aria_label("Theme");
+            let changed = choice.children(|group| {
+                group.item(None, "System");
+                group.item(Some(false), "Light");
+                group.item(Some(true), "Dark");
+            });
+            if changed {
+                ui.set_appearance(appearance(&self.settings));
+                self.save();
+            }
+        });
+    }
+
     fn updates(&mut self, ui: &mut Ui<'_>, installed: bool) {
         let update = self.updater.update();
         let busy = matches!(update, Update::Checking | Update::Downloading(_));
@@ -684,6 +708,9 @@ impl Gui {
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().max_w(760).self_center().p(16).gap(12).children(|ui| {
                 uploads_by_day(ui, &state.uploaded);
+                if !state.uploads.is_empty() {
+                    self.uploads(ui, &state.uploads);
+                }
                 if !winfsp {
                     ui.alert("WinFsp gives Windows the drive. It is free and installs once.")
                         .title("WinFsp is missing")
@@ -698,11 +725,9 @@ impl Gui {
                     ui.alert(text);
                 }
                 self.drive(ui, state);
-                if !state.uploads.is_empty() {
-                    self.uploads(ui, &state.uploads);
-                }
                 self.account(ui, state);
                 self.startup(ui);
+                self.theme(ui);
                 self.updates(ui, update::installed());
                 self.troubleshooting(ui, state);
                 legal(ui);

@@ -56,11 +56,13 @@ pub struct Settings {
     pub mount_on_start: bool,
     pub cache_gb: u32,
     pub auto_update: bool,
+    /// `None` follows Windows.
+    pub dark: Option<bool>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
-        Settings { letter: 'G', mount_on_start: true, cache_gb: 5, auto_update: true }
+        Settings { letter: 'G', mount_on_start: true, cache_gb: 5, auto_update: true, dark: None }
     }
 }
 
@@ -612,7 +614,12 @@ impl Supervisor {
                 }
             });
         }
-        self.after(Duration::from_secs(if self.watched { 1 } else { 60 }));
+        // Often enough for a progress bar, while there is one to see.
+        self.after(Duration::from_millis(match self.watched {
+            true if !self.shared.state().uploads.is_empty() => 250,
+            true => 1000,
+            false => 60_000,
+        }));
     }
 
     fn news(&mut self, news: News) {

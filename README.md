@@ -97,11 +97,13 @@ restart** does it at once. Only a copy made by the installer updates itself.
   similar ones: `a:b` is `a：b`. Google keeps the real names.
 - *My Drive* is shown. *Shared with me*, shared drives and *Computers* are not.
 - Deleted files go to Google Drive's trash.
-- What changes elsewhere is seen after up to a minute, also in Explorer windows that are open. If a file is changed here and elsewhere at the
-  same time, the last upload wins; Google keeps the version before in the file's history.
+- What changes elsewhere is seen after up to a minute, also in Explorer windows that are open. If a
+  file is changed here and elsewhere at the same time, the last upload wins; Google keeps the version
+  before in the file's history.
 - Reading fetches only the parts that are read. Changing part of a file fetches all of it first, as
   Google takes only whole files.
-- Two files upload at a time; the others wait in the queue that the window shows. To change that,
+- Two files upload at a time, each with a progress bar in the window; the others wait in the queue
+  below them. An upload begins about 5 seconds after a file is closed. To change how many go at once,
   see `UPLOADS_AT_ONCE` in `src/vfs.rs`: more is faster for many small files.
 - Files you save are kept on disk until they are uploaded, also through a crash or restart. The
   window lists them. The cache can exceed its limit while it holds those.
@@ -112,6 +114,7 @@ restart** does it at once. Only a copy made by the installer updates itself.
 - **Uploaded today** and its cells, one for each day, count finished uploads from this PC, each time a
   file is saved. The color gets stronger at 100 MB, 1 GB and 10 GB a day. About a year is kept in
   `uploaded.json`.
+- **Theme** sets the window to light or dark, or lets it follow Windows.
 - The app refuses to sign out while files wait for upload. If you are asked to sign in again, use
   the same account: waiting files go to whichever account is signed in.
 - This is no backup. A file deleted on the drive is deleted in Google Drive.

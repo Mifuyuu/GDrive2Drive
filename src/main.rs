@@ -173,6 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let updater = Updater::start(folder.clone(), settings.auto_update, changed.clone());
     let handle = Handle::start(paths, changed);
     let icon = Bitmap::from_png(include_bytes!("../assets/icon.png")).map_err(|e| e.to_string())?;
+    let options = Options::new(NAME).appearance(gui::appearance(&settings));
     let program = Program {
         gui: Gui::new(
             handle,
@@ -190,7 +191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         open: false,
         show: !std::env::args().any(|arg| arg == BACKGROUND),
     };
-    cpui::run_in_background(Options::new(NAME), program)?;
+    cpui::run_in_background(options, program)?;
     if updater.installs_on_exit() {
         update::install(&folder);
     }

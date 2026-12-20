@@ -77,9 +77,18 @@ fn quit(handle: &Handle) {
 fn settings_from_a_damaged_file_are_the_defaults() {
     let sandbox = Sandbox::new("settings");
     let dir = &sandbox.paths.dir;
-    let settings = Settings { letter: 'X', mount_on_start: false, cache_gb: 20, auto_update: false };
+    let settings = Settings {
+        letter: 'X',
+        mount_on_start: false,
+        cache_gb: 20,
+        auto_update: false,
+        dark: Some(true),
+    };
     settings.save(dir).unwrap();
     assert_eq!(Settings::load(dir), settings);
+    // As versions before the themes wrote it.
+    fs::write(dir.join("settings.json"), r#"{"letter":"X"}"#).unwrap();
+    assert_eq!(Settings::load(dir), Settings { letter: 'X', ..Settings::default() });
     for bad in ["{", r#"{"letter":"&"}"#, r#"{"cache_gb":0}"#] {
         fs::write(dir.join("settings.json"), bad).unwrap();
         assert_eq!(Settings::load(dir), Settings::default());

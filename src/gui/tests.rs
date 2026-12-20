@@ -172,10 +172,31 @@ fn the_queue_tells_the_state_of_each_file() {
     for text in ["46%", "Starting", "Failed, will try again"] {
         view.get(Role::Label, &format!("3.0 MB · {text}"));
     }
-    view.get(Role::Label, "and 14 more");
+    view.get(Role::Label, "and 29 more");
+    // One for each that uploads, seen without scrolling in a window of the usual height.
+    let bars = view.all(Role::ProgressIndicator);
+    assert_eq!(bars.len(), 2);
+    assert!(bars.iter().all(|bar| bar.rect().y < 600.0));
+    save("queue", &view);
     for button in ["Minimize", "Maximize", "Close"] {
         view.get(Role::Button, button);
     }
+}
+
+#[test]
+fn the_theme_can_be_chosen() {
+    let mut view = view("theme", mounted(), None);
+    // As in the app; here both are the light one at first.
+    view.ctx.set_themes(Theme::light(), Theme::dark());
+    for (name, dark) in [("Dark", Some(true)), ("Light", Some(false)), ("Dark", Some(true))] {
+        view.click(Role::RadioButton, name);
+        view.settle();
+        assert_eq!(Some(view.ctx.theme().is_dark()), dark);
+        assert_eq!(view.app.gui.settings.dark, dark);
+        save(&format!("theme {name}"), &view);
+    }
+    view.click(Role::RadioButton, "System");
+    assert_eq!(view.app.gui.settings.dark, None);
 }
 
 #[test]
