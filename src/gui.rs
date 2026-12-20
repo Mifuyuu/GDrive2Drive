@@ -90,11 +90,13 @@ fn storage_bar(ui: &mut Ui<'_>, storage: &Storage) {
             let (first, second) = storage_ends(storage, total, width);
             let track = p.theme().foreground.alpha(0.1);
             p.rounded(Rect::new(0.0, 0.0, width, 2.0 * R), R, track);
-            let end = if other == 0 { R } else { 0.0 };
-            p.rounded(Rect::new(0.0, 0.0, first, 2.0 * R), [R, end, end, R], blue);
-            let start = if drive == 0 { R } else { 0.0 };
-            let rest = Rect::new(first, 0.0, second - first, 2.0 * R);
-            p.rounded(rest, [start, R, R, start], yellow);
+            if other > 0 {
+                // It begins under the round end of the blue part, which lies on top.
+                let (from, start) = if drive > 0 { (first - R, 0.0) } else { (0.0, R) };
+                let rest = Rect::new(from, 0.0, second - from, 2.0 * R);
+                p.rounded(rest, [start, R, R, start], yellow);
+            }
+            p.rounded(Rect::new(0.0, 0.0, first, 2.0 * R), R, blue);
         });
     }
     ui.flow().w_fill().gap(12).children(|ui| {
@@ -347,7 +349,7 @@ impl Gui {
                 let badge = ui.badge(status_text(state.status));
                 match state.status {
                     Status::Mounted if state.online == Some(false) => badge.warning(),
-                    Status::Mounted => badge.success(),
+                    Status::Mounted => badge.primary(),
                     Status::Retrying => badge.warning(),
                     _ => badge,
                 };
