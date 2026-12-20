@@ -8,8 +8,9 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, OnceLock, PoisonError};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::UI::WindowsAndMessaging::CharUpperBuffW;
 
-use crate::vfs::{self, Code, Handle, Info, Vfs};
+use crate::vfs::{self, Code, Handle, Happened, Info, Notice, Vfs};
 use crate::win;
 
 const BUFFER_OVERFLOW: Code = Code(0x8000_0005_u32 as i32);
@@ -25,6 +26,8 @@ const FILE: u32 = 0x20 | 0x2000;
 const MAKE_FOLDER: u32 = 1;
 const WRITE_OR_APPEND: u32 = 2 | 4;
 const CLEANUP_DELETE: u32 = 1;
+/// The most bytes in one go, as the kernel keeps them in memory that is scarce.
+const NOTICES: usize = 8192;
 /// Each may wait for Google, and the others go on meanwhile.
 const THREADS: u32 = 16;
 
@@ -174,6 +177,7 @@ struct Api {
     start: unsafe extern "system" fn(Fs, u32) -> i32,
     stop: unsafe extern "system" fn(Fs),
     add_dir_info: unsafe extern "system" fn(*const DirInfo, *mut u8, u32, Out<u32>) -> u8,
+    notify: unsafe extern "system" fn(Fs, *const c_void, usize) -> i32,
 }
 
 fn library() -> Option<PathBuf> {
@@ -212,6 +216,7 @@ fn api() -> Option<&'static Api> {
             start: function!("FspFileSystemStartDispatcher"),
             stop: function!("FspFileSystemStopDispatcher"),
             add_dir_info: function!("FspFileSystemAddDirInfo"),
+            notify: function!("FspFileSystemNotify"),
         }
     };
     Some(API.get_or_init(|| api))
@@ -283,6 +288,15 @@ impl Mount {
         if status < 0 {
             return Err(format!("Drive {letter}: does not start (0x{status:08X})."));
         }
+        // It is there until the mount is dropped, which takes the watcher away first.
+        let fs = mount.fs as usize;
+        mount.vfs().set_watcher(Some(Box::new(move |notices| {
+            for batch in batches(notices) {
+                // Without NotifyBegin: a rename meanwhile could block both for good in older versions.
+                // If it fails, windows show the change only after F5.
+                unsafe { (api.notify)(fs as Fs, batch.as_ptr() as *const c_void, batch.len() * 8) };
+            }
+        })));
         Ok(mount)
     }
 
@@ -295,6 +309,7 @@ impl Drop for Mount {
     fn drop(&mut self) {
         // First, as what waits for the network would hold up the rest.
         self.vfs().stop();
+        self.vfs().set_watcher(None);
         unsafe {
             (self.api.stop)(self.fs);
             (self.api.delete)(self.fs);
@@ -302,6 +317,40 @@ impl Drop for Mount {
         let context = unsafe { Box::from_raw(self.context) };
         context.vfs.join();
     }
+}
+
+/// What changed, as a row of FSP_FSCTL_NOTIFY_INFO, each on a multiple of 8 bytes.
+fn batches(notices: &[Notice]) -> Vec<Vec<u64>> {
+    let mut batches: Vec<Vec<u64>> = Vec::new();
+    for notice in notices {
+        let mut name: Vec<u16> = notice.path.encode_utf16().collect();
+        // WinFsp knows files by their names in upper case.
+        unsafe { CharUpperBuffW(name.as_mut_ptr(), name.len() as u32) };
+        let size = 12 + name.len() * 2;
+        if size > NOTICES {
+            continue;
+        }
+        let (filter, action): (u32, u32) = match (notice.happened, notice.folder) {
+            // The name of a file or of a folder; or the attributes, size and time.
+            (Happened::Added, folder) => (1 + u32::from(folder), 1),
+            (Happened::Removed, folder) => (1 + u32::from(folder), 2),
+            (Happened::Modified, _) => (4 | 8 | 16, 3),
+        };
+        let mut bytes = (size as u16).to_le_bytes().to_vec();
+        bytes.extend([0, 0]);
+        bytes.extend(filter.to_le_bytes());
+        bytes.extend(action.to_le_bytes());
+        bytes.extend(name.iter().flat_map(|unit| unit.to_le_bytes()));
+        bytes.resize(size.next_multiple_of(8), 0);
+        let words = bytes.chunks(8).map(|word| {
+            word.iter().rev().fold(0, |sum, byte| sum << 8 | u64::from(*byte))
+        });
+        if batches.last().is_none_or(|last| last.len() * 8 + bytes.len() > NOTICES) {
+            batches.push(Vec::new());
+        }
+        batches.last_mut().into_iter().for_each(|last| last.extend(words.clone()));
+    }
+    batches
 }
 
 static INTERFACE: Interface = Interface {

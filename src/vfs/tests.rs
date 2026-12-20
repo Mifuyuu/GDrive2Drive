@@ -229,6 +229,7 @@ fn folders_and_files_are_found_and_read() {
         state.file("twin2", "twin.TXT", TOP, b"second");
     }
     let vfs = trial.start();
+    assert_eq!(vfs.volume().0, 15 << 30, "the size is known from the beginning");
     assert_eq!(vfs.names(r"\"), ["Away.url", "Folder", "Plan.url", "Twin.txt", "twin [twin2].TXT"]);
     assert_eq!(vfs.load(r"\TWIN.txt").unwrap(), b"first");
     assert_eq!(vfs.load(r"\Twin [twin2].txt").unwrap(), b"second");
@@ -708,6 +709,52 @@ fn changes_made_elsewhere_are_seen() {
     trial.fake.fail("GET /drive/v3/changes ", 1, How::Refuse(400, "invalid"));
     trial.fake.state().file("d", "d", TOP, b"d");
     wait("a new list", || vfs.names(r"\") == ["d"]);
+    vfs.join();
+}
+
+#[test]
+fn changes_made_elsewhere_are_passed_on_by_every_path() {
+    let trial = Trial::new("notices");
+    {
+        let mut state = trial.fake.state();
+        state.folder("f", "Folder", TOP);
+        state.folder("g", "deep", "f");
+        state.file("a", "a.txt", "g", b"a");
+        state.file("b", "b.txt", TOP, b"b");
+        state.put("cut", "link", SHORTCUT, TOP, b"f");
+        state.put("twin", "to b.txt", SHORTCUT, TOP, b"b");
+    }
+    let vfs = trial.start();
+    for folder in [r"\", r"\Folder", r"\Folder\deep"] {
+        vfs.names(folder);
+    }
+    let heard: Arc<Mutex<Vec<Notice>>> = Arc::default();
+    let ears = heard.clone();
+    vfs.set_watcher(Some(Box::new(move |notices| ears.lock().unwrap().extend_from_slice(notices))));
+    let hears = |what: &str, expected: &[(&str, bool, Happened)]| {
+        wait(what, || heard.lock().unwrap().len() >= expected.len());
+        let mut found = std::mem::take(&mut *heard.lock().unwrap());
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        let found: Vec<_> = found.iter().map(|n| (n.path.as_str(), n.folder, n.happened)).collect();
+        assert_eq!(found, expected, "{what}");
+    };
+    use Happened::*;
+    let target = r"\.shortcut-targets-by-id\f\deep";
+    trial.fake.state().file("new", "new.txt", "g", b"new");
+    hears("a new file", &[(&format!(r"{target}\new.txt"), false, Added), (r"\Folder\deep\new.txt", false, Added)]);
+    trial.fake.state().change("new", |file| file.trashed = true);
+    hears("a deleted one", &[(&format!(r"{target}\new.txt"), false, Removed), (r"\Folder\deep\new.txt", false, Removed)]);
+    trial.fake.state().change("b", |file| file.data = b"longer".to_vec());
+    hears("a changed one", &[(r"\b.txt", false, Modified), (r"\to b.txt", false, Modified)]);
+    trial.fake.state().change("g", |file| file.name = "renamed".into());
+    let renamed = r"\.shortcut-targets-by-id\f\renamed";
+    hears("a renamed folder", &[(target, true, Removed), (renamed, true, Added),
+        (r"\Folder\deep", true, Removed), (r"\Folder\renamed", true, Added)]);
+    // What this PC does itself comes back from Google too, and is no news.
+    vfs.save(r"\own.txt", b"own").unwrap();
+    vfs.wait_uploaded();
+    trial.fake.state().file("last", "last.txt", TOP, b"");
+    hears("only the last", &[(r"\last.txt", false, Added)]);
     vfs.join();
 }
 

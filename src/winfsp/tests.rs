@@ -126,6 +126,79 @@ fn other_programs_understand_the_drive() {
     assert_eq!((map.len(), &map[70000..70004]), (100_000, &12345i32.to_le_bytes()[..]));
 }
 
+/// What Explorer listens to, so that its windows follow what happens elsewhere.
+#[test]
+#[ignore = "needs WinFsp and a free drive letter"]
+fn windows_hears_of_changes_made_elsewhere() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::ReadDirectoryChangesW;
+
+    let trial = Trial::new("heard");
+    trial.fake.state().folder("f", "Folder", ROOT);
+    trial.fake.state().file("old", "old.txt", "f", b"old");
+    let (mount, root) = mount(&trial);
+    let folder = root.join("Folder");
+    assert_eq!(fs::read(folder.join("old.txt")).unwrap(), b"old");
+    let heard: Arc<Mutex<Vec<(u32, String)>>> = Arc::default();
+    let ears = heard.clone();
+    let watched = OpenOptions::new().read(true).custom_flags(0x0200_0000).open(&folder).unwrap();
+    std::thread::spawn(move || {
+        let mut buffer = [0u32; 4096];
+        let mut size = 0;
+        while unsafe {
+            let out = buffer.as_mut_ptr() as *mut c_void;
+            let handle = watched.as_raw_handle();
+            ReadDirectoryChangesW(handle, out, 16384, 0, 0x1F, &mut size, null_mut(), None) != 0
+        } && size > 0
+        {
+            let mut at = 0;
+            loop {
+                let (next, action, length) = (buffer[at], buffer[at + 1], buffer[at + 2] as usize / 2);
+                let units: Vec<u16> = buffer[at + 3..].iter()
+                    .flat_map(|two| [*two as u16, (*two >> 16) as u16]).take(length).collect();
+                ears.lock().unwrap().push((action, String::from_utf16(&units).unwrap()));
+                if next == 0 {
+                    break;
+                }
+                at += next as usize / 4;
+            }
+        }
+    });
+    let hears = |action: u32, name: &str| {
+        let what = format!("{action} {name}");
+        wait(&what, || heard.lock().unwrap().iter().any(|(a, n)| *a == action && n.eq_ignore_ascii_case(name)));
+    };
+    // The listener may not listen yet, so the first comes again until it is heard.
+    let mut i = 0;
+    wait("the first", || {
+        i += 1;
+        trial.fake.state().file(&format!("first{i}"), &format!("first{i}"), "f", b"");
+        std::thread::sleep(Duration::from_millis(150));
+        !heard.lock().unwrap().is_empty()
+    });
+    trial.fake.state().file("new", "ใหม่.txt", "f", b"new");
+    hears(1, "ใหม่.txt");
+    trial.fake.state().file("old", "old.txt", "f", b"changed");
+    hears(3, "old.txt");
+    assert_eq!(fs::read(folder.join("old.txt")).unwrap(), b"changed");
+    trial.fake.state().change("old", |file| file.trashed = true);
+    hears(2, "old.txt");
+    assert!(!folder.join("old.txt").exists());
+    // Many at once, while files here get new names.
+    for i in 0..300 {
+        trial.fake.state().file(&format!("many{i}"), &format!("many {i} {}", "x".repeat(80)), "f", b"");
+        fs::write(root.join("here"), "x").unwrap();
+        fs::rename(root.join("here"), root.join("there")).unwrap();
+    }
+    for i in [0, 150, 299] {
+        hears(1, &format!("many {i} {}", "x".repeat(80)));
+    }
+    mount.vfs().wait_uploaded();
+    // The listener is left to itself, as Windows does not wake it when the drive goes.
+    drop(mount);
+}
+
 /// Deleting a shortcut to a folder, in all the ways programs do it, must spare what is in there.
 #[test]
 #[ignore = "needs WinFsp and a free drive letter"]

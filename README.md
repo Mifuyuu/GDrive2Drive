@@ -97,7 +97,7 @@ restart** does it at once. Only a copy made by the installer updates itself.
   similar ones: `a:b` is `a：b`. Google keeps the real names.
 - *My Drive* is shown. *Shared with me*, shared drives and *Computers* are not.
 - Deleted files go to Google Drive's trash.
-- What changes elsewhere is seen after up to a minute. If a file is changed here and elsewhere at the
+- What changes elsewhere is seen after up to a minute, also in Explorer windows that are open. If a file is changed here and elsewhere at the
   same time, the last upload wins; Google keeps the version before in the file's history.
 - Reading fetches only the parts that are read. Changing part of a file fetches all of it first, as
   Google takes only whole files.
@@ -223,7 +223,7 @@ In the app both are one process. The app in the tray used 0.000% of the CPU over
 
 | | |
 |---|---|
-| Automatic, with real drives of WinFsp and a stand-in for Google | Reading, writing, changing parts, renaming, replacing, moving, deleting; names that Windows does not allow, and names that are there twice; memory-mapped files; PowerShell; 8 programs at once; the upload queue, its tries and going on after a cut; a full account; changes and deletions made elsewhere; shortcuts, and that deleting one spares what it leads to, with cmd, PowerShell, .NET and the engine behind Explorer; the limit of the cache, and using it again after a restart or a kill; being offline; the app being killed with files that wait; a refused sign-in; signing in, also with the real browser; signing out |
+| Automatic, with real drives of WinFsp and a stand-in for Google | Reading, writing, changing parts, renaming, replacing, moving, deleting; names that Windows does not allow, and names that are there twice; memory-mapped files; PowerShell; 8 programs at once; the upload queue, its tries and going on after a cut; a full account; changes and deletions made elsewhere, also in an open Explorer window; shortcuts, and that deleting one spares what it leads to, with cmd, PowerShell, .NET and the engine behind Explorer; the limit of the cache, and using it again after a restart or a kill; being offline; the app being killed with files that wait; a refused sign-in; signing in, also with the real browser; signing out |
 | Automatic, random | About 110 runs of about 700 random steps each on the drive, and as many through a shortcut, compared with an ordinary folder, with network failures and restarts |
 | Tested before the app had its own file system | The title bar's buttons; closing the window; a second launch; installing, uninstalling, and a whole update from a local file |
 | Tested with GitHub | Asking for the latest release; downloading a file and checking its SHA-256 |

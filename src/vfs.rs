@@ -156,6 +156,21 @@ impl Parts {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Happened {
+    Added,
+    Removed,
+    Modified,
+}
+
+/// Something that changed elsewhere, for the programs that show it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Notice {
+    pub path: String,
+    pub folder: bool,
+    pub happened: Happened,
+}
+
 /// In it is every folder that a shortcut leads to, by its ID. Google's own program does the same.
 const TARGETS: &str = r"\.shortcut-targets-by-id\";
 
@@ -384,13 +399,14 @@ impl Data {
         file.set_len(self.size)
     }
 
-    /// Takes over what Google says about the content.
-    fn take(&mut self, path: &Path, entry: &Entry) {
+    /// Takes over what Google says about the content, and tells whether it is another one.
+    fn take(&mut self, path: &Path, entry: &Entry) -> bool {
         self.fixed = entry.fixed;
         if self.dirty.is_some() {
-            return;
+            return false;
         }
-        if self.md5 != entry.md5 || self.size != entry.size {
+        let other = self.md5 != entry.md5 || self.size != entry.size;
+        if other {
             self.source += 1;
             self.size = entry.size;
             self.md5 = entry.md5.clone();
@@ -399,6 +415,7 @@ impl Data {
             self.parts = Parts::default();
         }
         self.modified = entry.modified;
+        other
     }
 
     fn resize(&mut self, path: &Path, size: u64) -> io::Result<()> {
@@ -684,7 +701,7 @@ impl Tree {
             node.created = entry.created;
             match &mut node.kind {
                 Kind::Link(text) => *text = link(),
-                Kind::File(content) => content.data().take(&content.path, entry),
+                Kind::File(content) => drop(content.data().take(&content.path, entry)),
                 Kind::Folder { .. } | Kind::Shortcut => {}
             }
         }
@@ -790,6 +807,24 @@ impl Tree {
         fs::rename(new, content.note())
     }
 
+    /// Every path by which Windows may know a file or folder. `targets` are the folders that
+    /// shortcuts lead to.
+    fn paths(&self, number: u64, targets: &HashSet<String>) -> Vec<String> {
+        let (mut paths, mut below, mut at) = (Vec::new(), String::new(), number);
+        while let Some(node) = self.nodes.get(&at) {
+            if at != number && targets.contains(&node.id) {
+                paths.push(format!("{TARGETS}{}{below}", node.id));
+            }
+            if at == ROOT {
+                paths.push(below);
+                break;
+            }
+            below = format!("\\{}{below}", node.name);
+            at = node.parent;
+        }
+        paths
+    }
+
     fn info(&self, number: u64) -> Result<Info> {
         let node = self.node(number)?;
         let (folder, size, modified) = match &node.kind {
@@ -876,6 +911,8 @@ pub struct Handle {
     pub list: Mutex<Vec<(String, Info)>>,
 }
 
+type Watcher = Box<dyn Fn(&[Notice]) + Send + Sync>;
+
 pub struct Vfs {
     drive: Drive,
     options: Options,
@@ -886,6 +923,8 @@ pub struct Vfs {
     storage: Mutex<Option<Storage>>,
     fetched: AtomicU64,
     tell: Box<dyn Fn(News) + Send + Sync>,
+    /// Who passes on to Windows what changed elsewhere.
+    watcher: Mutex<Option<Watcher>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -901,6 +940,8 @@ impl Vfs {
         let root = drive.root()?;
         // Before anything is listed, so that no change falls between.
         let token = drive.changes_start()?;
+        // Before the drive is there, so that Windows never sees a wrong size.
+        let about = drive.about().ok();
         let mut tree = Tree {
             nodes: HashMap::new(),
             by_id: HashMap::new(),
@@ -922,9 +963,10 @@ impl Vfs {
             tree: Mutex::new(tree),
             wake: Condvar::new(),
             ids: Mutex::default(),
-            storage: Mutex::default(),
+            storage: Mutex::new(about.as_ref().map(|(storage, _)| *storage)),
             fetched: AtomicU64::new(0),
             tell: Box::new(tell),
+            watcher: Mutex::default(),
             threads: Mutex::default(),
         });
         let mut threads = Vec::new();
@@ -940,7 +982,7 @@ impl Vfs {
             }));
         }
         let watcher = vfs.clone();
-        threads.push(std::thread::spawn(move || watcher.watch(token)));
+        threads.push(std::thread::spawn(move || watcher.watch(token, about)));
         *vfs.threads.lock().unwrap_or_else(PoisonError::into_inner) = threads;
         Ok(vfs)
     }
@@ -951,6 +993,11 @@ impl Vfs {
         // With the lock, so that no thread misses it on its way to sleep.
         let _tree = self.tree();
         self.wake.notify_all();
+    }
+
+    /// Who hears of what changes elsewhere, if anyone.
+    pub fn set_watcher(&self, watcher: Option<Watcher>) {
+        *self.watcher.lock().unwrap_or_else(PoisonError::into_inner) = watcher;
     }
 
     /// Waits for the uploads to end where they are.
@@ -1971,8 +2018,11 @@ impl Vfs {
     }
 
     /// Follows what changes on Drive, until the end.
-    fn watch(&self, mut token: String) {
-        let mut account_at: Option<Instant> = None;
+    fn watch(&self, mut token: String, about: Option<(Storage, String)>) {
+        let mut account_at = about.is_some().then(Instant::now);
+        if let Some((storage, account)) = about {
+            (self.tell)(News::Account(storage, account));
+        }
         let mut away = false;
         while !self.drive.stopped() {
             if account_at.is_none_or(|at| at.elapsed() >= ACCOUNT_CHECK_EVERY)
@@ -2020,6 +2070,8 @@ impl Vfs {
             // Google does not know the place in the list any more: everything is listed anew.
             Err(Error::NotFound | Error::Other(_)) => {
                 *token = self.drive.changes_start()?;
+                // shortcut: windows that are open show this only after F5, compare the lists if
+                // it ever happens often.
                 for node in self.tree().nodes.values_mut() {
                     if let Kind::Folder { read, .. } = &mut node.kind {
                         *read = false;
@@ -2043,13 +2095,19 @@ impl Vfs {
                 shortcuts.entry(target.clone()).or_default().push(*number);
             }
         }
+        let targets = tree.nodes.values().filter(|node| matches!(node.kind, Kind::Shortcut));
+        let targets: HashSet<String> = targets.filter_map(|node| node.target.clone()).collect();
+        let mut notices = Vec::new();
         for (id, entry) in changes {
             for number in shortcuts.get(&id).into_iter().flatten() {
                 let Some(node) = tree.nodes.get(number).filter(|n| !n.newer_than(time)) else {
                     continue;
                 };
                 if let (Some(entry), Some(content)) = (&entry, node.content()) {
-                    content.data().take(&content.path, entry);
+                    let other = content.data().take(&content.path, entry);
+                    for path in tree.paths(*number, &targets).into_iter().filter(|_| other) {
+                        notices.push(Notice { path, folder: false, happened: Happened::Modified });
+                    }
                     continue;
                 }
                 // Listing its folder anew finds out what it is now.
@@ -2065,6 +2123,15 @@ impl Vfs {
             }
             let parent = entry.as_ref().and_then(|entry| tree.by_id.get(&entry.parent).copied());
             let waits = known.is_some_and(|number| tree.dirty.contains(&number));
+            let look = |tree: &Tree, number: Option<u64>| {
+                let info = number.and_then(|number| tree.info(number).ok());
+                (info, info.map_or(Vec::new(), |info| tree.paths(info.number, &targets)))
+            };
+            let source = |tree: &Tree| {
+                let content = known.and_then(|number| tree.nodes.get(&number)?.content());
+                content.map(|content| content.data().source)
+            };
+            let ((before, old_paths), old_source) = (look(&tree, known), source(&tree));
             match (entry, parent) {
                 (Some(entry), Some(parent)) => {
                     let read = tree.nodes.get(&parent);
@@ -2091,11 +2158,31 @@ impl Vfs {
             if let Some(number) = known.filter(|_| waits) {
                 let _ = tree.write_note(number);
             }
+            let (after, new_paths) = look(&tree, tree.by_id.get(&id).copied().or(known));
+            let mut note = |info: Option<Info>, path: &String, happened| {
+                let folder = info.is_some_and(|info| info.folder);
+                notices.push(Notice { path: path.clone(), folder, happened });
+            };
+            for path in old_paths.iter().filter(|path| !new_paths.contains(path)) {
+                note(before, path, Happened::Removed);
+            }
+            for path in &new_paths {
+                if !old_paths.contains(path) {
+                    note(after, path, Happened::Added);
+                } else if source(&tree) != old_source {
+                    // Not for other times alone: programs would think that someone else saved it.
+                    note(after, path, Happened::Modified);
+                }
+            }
         }
         let saved = std::mem::take(&mut tree.saved);
         self.tell_saved(saved);
         drop(tree);
         self.wake.notify_all();
+        let watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(watcher) = watcher.as_ref().filter(|_| !notices.is_empty()) {
+            watcher(&notices);
+        }
         Ok(())
     }
 }
